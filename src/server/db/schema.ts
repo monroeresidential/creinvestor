@@ -433,6 +433,8 @@ export const updateAttachments = sqliteTable(
 export const emailDeliveries = sqliteTable("email_deliveries", {
   id: text("id").primaryKey(),
   updateId: text("update_id").references(() => investorUpdates.id, { onDelete: "cascade" }),
+  documentId: text("document_id").references(() => documents.id, { onDelete: "set null" }),
+  notificationType: text("notification_type").notNull().default("investor_update"),
   contactId: text("contact_id").references(() => contacts.id, { onDelete: "set null" }),
   recipientEmail: text("recipient_email").notNull(),
   listType: text("list_type").notNull().default("investor_updates"),
@@ -479,4 +481,52 @@ export const investorInvites = sqliteTable("investor_invites", {
   acceptedAt: text("accepted_at"),
   revokedAt: text("revoked_at"),
   createdAt: text("created_at").notNull(),
+});
+
+export const taxExpectations = sqliteTable("tax_expectations", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => offerings.id, { onDelete: "cascade" }),
+  taxYear: integer("tax_year").notNull(),
+  expectedDeliveryDate: text("expected_delivery_date"),
+  status: text("status").notNull().default("pending"),
+  notes: text("notes"),
+  updatedByUserId: text("updated_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const taxDocumentRequests = sqliteTable("tax_document_requests", {
+  id: text("id").primaryKey(),
+  requestedByUserId: text("requested_by_user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  profileId: text("profile_id")
+    .notNull()
+    .references(() => investorProfiles.id, { onDelete: "cascade" }),
+  offeringId: text("offering_id").references(() => offerings.id, { onDelete: "set null" }),
+  taxYear: integer("tax_year").notNull(),
+  documentType: text("document_type").notNull().default("tax_k1"),
+  notes: text("notes"),
+  status: text("status").notNull().default("open"),
+  resolvedByUserId: text("resolved_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  resolvedAt: text("resolved_at"),
+  resolutionNote: text("resolution_note"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const backupRuns = sqliteTable("backup_runs", {
+  id: text("id").primaryKey(),
+  triggerType: text("trigger_type").notNull(),
+  status: text("status").notNull(),
+  r2Prefix: text("r2_prefix").notNull(),
+  manifestKey: text("manifest_key"),
+  tableCount: integer("table_count").notNull().default(0),
+  totalRows: integer("total_rows").notNull().default(0),
+  totalBytes: integer("total_bytes").notNull().default(0),
+  errorMessage: text("error_message"),
+  startedAt: text("started_at").notNull(),
+  completedAt: text("completed_at"),
 });

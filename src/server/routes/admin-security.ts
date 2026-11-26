@@ -18,6 +18,7 @@ import {
   type SignedAuditChainEntry,
 } from "@server/crypto";
 import { classifyEmailError } from "@server/security/email-service";
+import { runOffsiteD1Backup } from "@server/security/backup-service";
 import { escapeHtmlText } from "@server/security/html-sanitize";
 import { utf8Encode } from "@server/crypto/encoding";
 import { primaryDb } from "@server/db/primary";
@@ -1269,6 +1270,50 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
           metadata: { errorCode: code },
         });
         return c.json({ ok: false, error: redactedMessage, code }, 503);
+      }
+    }
+  );
+
+  // Off-site D1 JSONL R2 backup run history (Plan v5 Commit 6)
+  router.get(
+    "/backups",
+    enforceManifestPolicy("GET /api/admin/security/backups"),
+    async (c) => {
+      const db = primaryDb(c.env.DB);
+      const { results } = await db
+        .prepare(
+          `SELECT id, trigger_type, status, r2_prefix, manifest_key, table_count,
+                  total_rows, total_bytes, error_message, started_at, completed_at
+           FROM backup_runs
+           ORDER BY started_at DESC
+           LIMIT 50`
+        )
+        .all();
+      return c.json({
+        backups: results,
+        pointInTimeRestoreNote:
+          "Use Cloudflare D1 Time Travel for consistent point-in-time transactional restore; R2 JSONL exports are off-site compliance copies.",
+      });
+    }
+  );
+
+  // Trigger an on-demand off-site D1 JSONL R2 backup (step_up_sponsor_admin)
+  router.post(
+    "/backups/run",
+    enforceManifestPolicy("POST /api/admin/security/backups/run"),
+    async (c) => {
+      const principal = c.get("principal")!;
+      try {
+        const summary = await runOffsiteD1Backup(c.env, "manual", {
+          id: principal.userId,
+          role: principal.role,
+        });
+        return c.json({ ok: true, backup: summary }, 201);
+      } catch (err) {
+        return c.json(
+          { error: err instanceof Error ? err.message : "Off-site backup run failed" },
+          500
+        );
       }
     }
   );

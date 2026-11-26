@@ -407,6 +407,7 @@ export function createUpdateRoutes(): Hono<{ Bindings: Env; Variables: AppVariab
         .bind(...binds),
     ];
     // If audience fields changed on a draft (e.g. after an interrupted publish), clear any leftover queued rows.
+    // Re-check status='draft' inside DELETE so a concurrent publish can never lose its queued deliveries.
     if (
       parsed.data.audienceType !== undefined ||
       parsed.data.offeringId !== undefined ||
@@ -414,19 +415,32 @@ export function createUpdateRoutes(): Hono<{ Bindings: Env; Variables: AppVariab
     ) {
       statements.push(
         db
-          .prepare("DELETE FROM email_deliveries WHERE update_id = ?1 AND status = 'queued'")
+          .prepare(
+            `DELETE FROM email_deliveries
+             WHERE update_id = ?1
+               AND status = 'queued'
+               AND EXISTS (SELECT 1 FROM investor_updates WHERE id = ?1 AND status = 'draft')`
+          )
           .bind(updateId)
       );
     }
     if (attachIds !== undefined) {
       statements.push(
-        db.prepare("DELETE FROM update_attachments WHERE update_id = ?1").bind(updateId)
+        db
+          .prepare(
+            `DELETE FROM update_attachments
+             WHERE update_id = ?1
+               AND EXISTS (SELECT 1 FROM investor_updates WHERE id = ?1 AND status = 'draft')`
+          )
+          .bind(updateId)
       );
       for (const docId of attachIds) {
         statements.push(
           db
             .prepare(
-              "INSERT OR IGNORE INTO update_attachments (update_id, document_id, created_at) VALUES (?1, ?2, ?3)"
+              `INSERT OR IGNORE INTO update_attachments (update_id, document_id, created_at)
+               SELECT ?1, ?2, ?3
+               WHERE EXISTS (SELECT 1 FROM investor_updates WHERE id = ?1 AND status = 'draft')`
             )
             .bind(updateId, docId, nowIso)
         );

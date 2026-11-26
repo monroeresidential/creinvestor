@@ -5,6 +5,7 @@ import {
   Download,
   Eye,
   EyeOff,
+  FileSpreadsheet,
   Kanban,
   Layers,
   ListChecks,
@@ -17,6 +18,7 @@ import {
   Upload,
   Users,
 } from "lucide-react";
+import { TaxCenterPanel } from "./TaxCenterPanel";
 import { UpdatesAndDocsPanel } from "./UpdatesAndDocsPanel";
 
 interface CrmWorkspaceProps {
@@ -213,7 +215,7 @@ async function apiRequest<T>(
   return data;
 }
 
-type WorkspaceTab = "directory" | "pipelines" | "tasks" | "ledger" | "updates";
+type WorkspaceTab = "directory" | "pipelines" | "tasks" | "ledger" | "updates" | "tax";
 
 export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("directory");
@@ -876,6 +878,18 @@ export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
           >
             <Mail className="h-4 w-4" />
             Updates &amp; Docs
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("tax")}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold ${
+              activeTab === "tax"
+                ? "bg-emerald-500 text-slate-950"
+                : "border border-slate-800 bg-slate-900/70 text-slate-300 hover:bg-slate-800"
+            }`}
+          >
+            <FileSpreadsheet className="h-4 w-4" />
+            Tax Center &amp; K-1s
           </button>
         </nav>
       </div>
@@ -1986,6 +2000,9 @@ export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
       )}
       {activeTab === "updates" && (
         <UpdatesAndDocsPanel userRole={userRole} offerings={offerings} tags={tags} />
+      )}
+      {activeTab === "tax" && (
+        <TaxCenterPanel userRole={userRole} stepUpValid={stepUpValid} offerings={offerings} />
       )}
     </div>
   );

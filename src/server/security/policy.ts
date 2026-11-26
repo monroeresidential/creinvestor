@@ -55,6 +55,8 @@ export const ROUTE_POLICIES: Readonly<Record<string, RoutePolicy>> = Object.free
   "GET /api/admin/security/audit-logs": "sponsor_admin",
   "PATCH /api/admin/security/settings": "step_up_sponsor_admin",
   "POST /api/admin/security/email/test": "sponsor_admin",
+  "GET /api/admin/security/backups": "sponsor_admin",
+  "POST /api/admin/security/backups/run": "step_up_sponsor_admin",
   "POST /api/admin/security/key-rotation/register": "step_up_sponsor_admin",
   "POST /api/admin/security/key-rotation/activate": "step_up_sponsor_admin",
   "POST /api/admin/security/key-rotation/reencrypt": "step_up_sponsor_admin",
@@ -83,9 +85,23 @@ export const ROUTE_POLICIES: Readonly<Record<string, RoutePolicy>> = Object.free
   "GET /api/documents/:id/download": "authenticated",
   "DELETE /api/documents/:id": "sponsor_admin",
 
-  // Minimal LP Portal (Commit 5)
+  // K-1 Tax Center (Commit 6)
+  "POST /api/tax/match-candidates": "sponsor_any",
+  "GET /api/tax/documents": "sponsor_any",
+  "POST /api/tax/documents": "sponsor_any",
+  "POST /api/tax/documents/:id/notify": "sponsor_any",
+  "DELETE /api/tax/documents/:id": "sponsor_admin",
+  "GET /api/tax/tracker": "sponsor_any",
+  "PUT /api/tax/expectations": "sponsor_any",
+  "GET /api/tax/requests": "sponsor_any",
+  "PATCH /api/tax/requests/:id": "sponsor_any",
+
+  // LP Portal (Commit 5 + Commit 6 Tax Center & FMV Letter)
   "GET /api/portal/updates": "authenticated",
   "GET /api/portal/documents": "authenticated",
+  "GET /api/portal/tax-documents": "authenticated",
+  "POST /api/portal/tax-requests": "authenticated",
+  "GET /api/portal/fmv-letter": "authenticated",
 
   // Investor CRM (Commit 4)
   "GET /api/crm/contacts": "sponsor_any",

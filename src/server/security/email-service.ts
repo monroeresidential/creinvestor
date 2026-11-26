@@ -6,7 +6,7 @@ import { escapeHtmlText, htmlToPlainText, sanitizeUpdateHtml } from "@server/sec
 import { generateOpaqueToken } from "@server/security/sessions";
 import { sha256Hex } from "@server/security/totp";
 
-export type EmailListType = "investor_updates" | "marketing_prospects";
+export type EmailListType = "investor_updates" | "marketing_prospects" | "tax_notifications";
 
 export type ClassifiedEmailError =
   | "E_RATE_LIMIT_EXCEEDED"
@@ -91,11 +91,23 @@ function formatCentsUsd(cents: number): string {
 interface DeliveryRecord {
   id: string;
   update_id: string | null;
+  document_id: string | null;
+  notification_type: string;
   contact_id: string | null;
   recipient_email: string;
   list_type: EmailListType;
   status: string;
   attempts: number;
+}
+
+interface TaxDocNoticeRecord {
+  id: string;
+  category: string;
+  title: string;
+  tax_year: number | null;
+  soft_deleted_at: string | null;
+  profile_name: string | null;
+  offering_name: string | null;
 }
 
 interface UpdateRecord {
@@ -170,12 +182,13 @@ export async function processEmailQueueBatch(
     let cleanSubject = "";
     let emailText = "";
     let emailHtml = "";
-    let oneClickUrl = "";
+    let oneClickUrl: string | null = null;
 
     try {
       delivery = await db
         .prepare(
-          "SELECT id, update_id, contact_id, recipient_email, list_type, status, attempts FROM email_deliveries WHERE id = ?1"
+          `SELECT id, update_id, document_id, notification_type, contact_id, recipient_email, list_type, status, attempts
+           FROM email_deliveries WHERE id = ?1`
         )
         .bind(deliveryId)
         .first<DeliveryRecord>();
@@ -185,49 +198,23 @@ export async function processEmailQueueBatch(
         continue;
       }
 
-      // Re-check unsubscribe list right before sending (honors immediate opt-outs after enqueue).
-      const unsub = await db
-        .prepare("SELECT id FROM email_unsubscribes WHERE email = ?1 AND list_type = ?2")
-        .bind(delivery.recipient_email.toLowerCase(), delivery.list_type)
-        .first<{ id: string }>();
-      if (unsub) {
-        await db
-          .prepare(
-            "UPDATE email_deliveries SET status = 'suppressed', last_error_code = 'UNSUBSCRIBED', updated_at = ?1 WHERE id = ?2"
-          )
-          .bind(new Date().toISOString(), delivery.id)
-          .run();
-        message.ack();
-        continue;
-      }
-
-      if (!delivery.update_id) {
-        await db
-          .prepare(
-            "UPDATE email_deliveries SET status = 'permanently_failed', last_error_code = 'UPDATE_NOT_FOUND', updated_at = ?1 WHERE id = ?2"
-          )
-          .bind(new Date().toISOString(), delivery.id)
-          .run();
-        message.ack();
-        continue;
-      }
-
-      const update = await db
-        .prepare(
-          "SELECT id, title, subject, body_html, body_text, offering_id, include_performance_summary, email_delivery_mode FROM investor_updates WHERE id = ?1"
-        )
-        .bind(delivery.update_id)
-        .first<UpdateRecord>();
-
-      if (!update) {
-        await db
-          .prepare(
-            "UPDATE email_deliveries SET status = 'permanently_failed', last_error_code = 'UPDATE_NOT_FOUND', updated_at = ?1 WHERE id = ?2"
-          )
-          .bind(new Date().toISOString(), delivery.id)
-          .run();
-        message.ack();
-        continue;
+      // Re-check unsubscribe list right before sending for non-transactional lists (investor_updates / marketing_prospects).
+      // Transactional `tax_notifications` (K-1 ready notices) are legal tax notices and do not honor marketing opt-outs.
+      if (delivery.notification_type !== "tax_k1_ready" && delivery.list_type !== "tax_notifications") {
+        const unsub = await db
+          .prepare("SELECT id FROM email_unsubscribes WHERE email = ?1 AND list_type = ?2")
+          .bind(delivery.recipient_email.toLowerCase(), delivery.list_type)
+          .first<{ id: string }>();
+        if (unsub) {
+          await db
+            .prepare(
+              "UPDATE email_deliveries SET status = 'suppressed', last_error_code = 'UNSUBSCRIBED', updated_at = ?1 WHERE id = ?2"
+            )
+            .bind(new Date().toISOString(), delivery.id)
+            .run();
+          message.ack();
+          continue;
+        }
       }
 
       // M3: Defer (instead of exhausting 5 queue retries in 25 min -> DLQ permanent failure) when sender is unconfigured!
@@ -253,82 +240,169 @@ export async function processEmailQueueBatch(
         continue;
       }
 
-      const [oneClickToken, prefToken] = await Promise.all([
-        issueUnsubscribeToken(db, {
-          email: delivery.recipient_email,
-          listType: delivery.list_type,
-          purpose: "rfc8058_one_click",
-        }),
-        issueUnsubscribeToken(db, {
-          email: delivery.recipient_email,
-          listType: delivery.list_type,
-          purpose: "preference_center",
-        }),
-      ]);
-
       const firmName = sanitizeEmailHeaderText(firm.firm_name ?? "CREInvestor");
       const canonicalDomain = firm.canonical_domain;
-      const portalUpdatesUrl = `https://${canonicalDomain}/app/updates`;
-      // RFC 8058 path token (strictly unsubscribe-only, 1 address + 1 list); Preference Center uses #token= fragment.
-      oneClickUrl = `https://${canonicalDomain}/api/email/unsubscribe/${encodeURIComponent(oneClickToken)}`;
-      const prefCenterUrl = `https://${canonicalDomain}/preferences#token=${encodeURIComponent(prefToken)}`;
-
-      // Opt-in performance merge block (OFF by default; scoped strictly to this recipient contact's holdings!)
-      let perfHtml = "";
-      let perfText = "";
-      if (update.include_performance_summary === 1 && delivery.contact_id) {
-        const offeringFilter = update.offering_id ? "AND h.offering_id = ?2" : "";
-        const binds = update.offering_id ? [delivery.contact_id, update.offering_id] : [delivery.contact_id];
-        const summary = await db
-          .prepare(
-            `SELECT
-               COALESCE(SUM(h.committed_cents), 0) AS committed_cents,
-               COALESCE(SUM(h.funded_cents), 0) AS funded_cents,
-               COUNT(*) AS holding_count
-             FROM holdings h
-             INNER JOIN investor_profiles p ON p.id = h.profile_id
-             WHERE p.contact_id = ?1 AND h.status IN ('committed', 'active') ${offeringFilter}`
-          )
-          .bind(...binds)
-          .first<{ committed_cents: number; funded_cents: number; holding_count: number }>();
-
-        if (summary && summary.holding_count > 0) {
-          perfText = `\n\nYour Position Summary: Committed ${formatCentsUsd(summary.committed_cents)} | Funded ${formatCentsUsd(summary.funded_cents)}`;
-          perfHtml = `<p><strong>Your Position Summary:</strong> Committed ${escapeHtmlText(
-            formatCentsUsd(summary.committed_cents)
-          )} &middot; Funded ${escapeHtmlText(formatCentsUsd(summary.funded_cents))}</p>`;
-        }
-      }
-
-      // Default mode is `notification_only` (Plan v5): sends subject + portal link without exposing full prose in email.
-      if (update.email_delivery_mode === "full_body") {
-        // Defensive double-sanitization on render
-        const cleanBodyHtml = sanitizeUpdateHtml(update.body_html);
-        const cleanBodyText = htmlToPlainText(cleanBodyHtml);
-        emailHtml = `<div><p><strong>${escapeHtmlText(firmName)}</strong> &mdash; ${escapeHtmlText(
-          update.title
-        )}</p>${cleanBodyHtml}${perfHtml}<p><a href="${escapeHtmlText(
-          portalUpdatesUrl
-        )}">View in Investor Portal</a></p><hr><p><a href="${escapeHtmlText(
-          prefCenterUrl
-        )}">Manage email preferences</a></p></div>`;
-        emailText = `${firmName} — ${update.title}\n\n${cleanBodyText}${perfText}\n\nView in Investor Portal: ${portalUpdatesUrl}\n\nManage email preferences: ${prefCenterUrl}`;
-      } else {
-        emailHtml = `<div><p>A new investor update from <strong>${escapeHtmlText(
-          firmName
-        )}</strong> is ready in your secure portal:</p><p><strong>${escapeHtmlText(
-          update.title
-        )}</strong></p>${perfHtml}<p><a href="${escapeHtmlText(
-          portalUpdatesUrl
-        )}">Sign in to read update &amp; download attachments</a></p><hr><p><a href="${escapeHtmlText(
-          prefCenterUrl
-        )}">Manage email preferences</a></p></div>`;
-        emailText = `A new investor update from ${firmName} is ready in your secure portal:\n\n${update.title}${perfText}\n\nSign in to read update & download attachments: ${portalUpdatesUrl}\n\nManage email preferences: ${prefCenterUrl}`;
-      }
-
       fromEmail = sanitizeEmailHeaderText(firm.sender_email);
       fromName = sanitizeEmailHeaderText(firm.sender_name ?? firmName);
-      cleanSubject = sanitizeEmailHeaderText(update.subject);
+
+      if (delivery.notification_type === "tax_k1_ready") {
+        if (!delivery.document_id) {
+          await db
+            .prepare(
+              "UPDATE email_deliveries SET status = 'permanently_failed', last_error_code = 'DOCUMENT_NOT_FOUND', updated_at = ?1 WHERE id = ?2"
+            )
+            .bind(new Date().toISOString(), delivery.id)
+            .run();
+          message.ack();
+          continue;
+        }
+
+        const taxDoc = await db
+          .prepare(
+            `SELECT d.id, d.category, d.title, d.tax_year, d.soft_deleted_at,
+                    p.profile_name, o.name AS offering_name
+             FROM documents d
+             LEFT JOIN investor_profiles p ON p.id = d.profile_id
+             LEFT JOIN offerings o ON o.id = d.offering_id
+             WHERE d.id = ?1`
+          )
+          .bind(delivery.document_id)
+          .first<TaxDocNoticeRecord>();
+
+        if (!taxDoc || taxDoc.soft_deleted_at !== null) {
+          await db
+            .prepare(
+              "UPDATE email_deliveries SET status = 'suppressed', last_error_code = 'DOCUMENT_DELETED', updated_at = ?1 WHERE id = ?2"
+            )
+            .bind(new Date().toISOString(), delivery.id)
+            .run();
+          message.ack();
+          continue;
+        }
+
+        const taxPortalUrl = `https://${canonicalDomain}/app/tax-center`;
+        const yearLabel = taxDoc.tax_year ? `${taxDoc.tax_year} ` : "";
+        const docLabel = taxDoc.category === "tax_k1" ? "Schedule K-1" : "Tax Document";
+        const offeringLine = taxDoc.offering_name ? ` for ${taxDoc.offering_name}` : "";
+        const profileLine = taxDoc.profile_name ? ` (${taxDoc.profile_name})` : "";
+
+        cleanSubject = sanitizeEmailHeaderText(
+          `${firmName}: Your ${yearLabel}${docLabel} is ready in your secure portal`
+        );
+        // Security invariant (Plan v5): NEVER attach tax documents and NEVER include TINs or financial figures in email!
+        emailHtml = `<div><p>Your <strong>${escapeHtmlText(yearLabel)}${escapeHtmlText(
+          docLabel
+        )}</strong>${escapeHtmlText(offeringLine)}${escapeHtmlText(
+          profileLine
+        )} is now available in your secure ${escapeHtmlText(
+          firmName
+        )} Investor Tax Center.</p><p>For your security, tax documents are never attached to email and require multi-factor step-up verification to download.</p><p><a href="${escapeHtmlText(
+          taxPortalUrl
+        )}">Sign in to download your tax document</a></p></div>`;
+        emailText = `Your ${yearLabel}${docLabel}${offeringLine}${profileLine} is now available in your secure ${firmName} Investor Tax Center.\n\nFor your security, tax documents are never attached to email and require multi-factor step-up verification to download.\n\nSign in to download: ${taxPortalUrl}`;
+      } else {
+        if (!delivery.update_id) {
+          await db
+            .prepare(
+              "UPDATE email_deliveries SET status = 'permanently_failed', last_error_code = 'UPDATE_NOT_FOUND', updated_at = ?1 WHERE id = ?2"
+            )
+            .bind(new Date().toISOString(), delivery.id)
+            .run();
+          message.ack();
+          continue;
+        }
+
+        const update = await db
+          .prepare(
+            "SELECT id, title, subject, body_html, body_text, offering_id, include_performance_summary, email_delivery_mode FROM investor_updates WHERE id = ?1"
+          )
+          .bind(delivery.update_id)
+          .first<UpdateRecord>();
+
+        if (!update) {
+          await db
+            .prepare(
+              "UPDATE email_deliveries SET status = 'permanently_failed', last_error_code = 'UPDATE_NOT_FOUND', updated_at = ?1 WHERE id = ?2"
+            )
+            .bind(new Date().toISOString(), delivery.id)
+            .run();
+          message.ack();
+          continue;
+        }
+
+        const [oneClickToken, prefToken] = await Promise.all([
+          issueUnsubscribeToken(db, {
+            email: delivery.recipient_email,
+            listType: delivery.list_type,
+            purpose: "rfc8058_one_click",
+          }),
+          issueUnsubscribeToken(db, {
+            email: delivery.recipient_email,
+            listType: delivery.list_type,
+            purpose: "preference_center",
+          }),
+        ]);
+
+        const portalUpdatesUrl = `https://${canonicalDomain}/app/updates`;
+        // RFC 8058 path token (strictly unsubscribe-only, 1 address + 1 list); Preference Center uses #token= fragment.
+        oneClickUrl = `https://${canonicalDomain}/api/email/unsubscribe/${encodeURIComponent(oneClickToken)}`;
+        const prefCenterUrl = `https://${canonicalDomain}/preferences#token=${encodeURIComponent(prefToken)}`;
+
+        // Opt-in performance merge block (OFF by default; scoped strictly to this recipient contact's holdings!)
+        let perfHtml = "";
+        let perfText = "";
+        if (update.include_performance_summary === 1 && delivery.contact_id) {
+          const offeringFilter = update.offering_id ? "AND h.offering_id = ?2" : "";
+          const binds = update.offering_id ? [delivery.contact_id, update.offering_id] : [delivery.contact_id];
+          const summary = await db
+            .prepare(
+              `SELECT
+                 COALESCE(SUM(h.committed_cents), 0) AS committed_cents,
+                 COALESCE(SUM(h.funded_cents), 0) AS funded_cents,
+                 COUNT(*) AS holding_count
+               FROM holdings h
+               INNER JOIN investor_profiles p ON p.id = h.profile_id
+               WHERE p.contact_id = ?1 AND h.status IN ('committed', 'active') ${offeringFilter}`
+            )
+            .bind(...binds)
+            .first<{ committed_cents: number; funded_cents: number; holding_count: number }>();
+
+          if (summary && summary.holding_count > 0) {
+            perfText = `\n\nYour Position Summary: Committed ${formatCentsUsd(summary.committed_cents)} | Funded ${formatCentsUsd(summary.funded_cents)}`;
+            perfHtml = `<p><strong>Your Position Summary:</strong> Committed ${escapeHtmlText(
+              formatCentsUsd(summary.committed_cents)
+            )} &middot; Funded ${escapeHtmlText(formatCentsUsd(summary.funded_cents))}</p>`;
+          }
+        }
+
+        // Default mode is `notification_only` (Plan v5): sends subject + portal link without exposing full prose in email.
+        if (update.email_delivery_mode === "full_body") {
+          // Defensive double-sanitization on render
+          const cleanBodyHtml = sanitizeUpdateHtml(update.body_html);
+          const cleanBodyText = htmlToPlainText(cleanBodyHtml);
+          emailHtml = `<div><p><strong>${escapeHtmlText(firmName)}</strong> &mdash; ${escapeHtmlText(
+            update.title
+          )}</p>${cleanBodyHtml}${perfHtml}<p><a href="${escapeHtmlText(
+            portalUpdatesUrl
+          )}">View in Investor Portal</a></p><hr><p><a href="${escapeHtmlText(
+            prefCenterUrl
+          )}">Manage email preferences</a></p></div>`;
+          emailText = `${firmName} — ${update.title}\n\n${cleanBodyText}${perfText}\n\nView in Investor Portal: ${portalUpdatesUrl}\n\nManage email preferences: ${prefCenterUrl}`;
+        } else {
+          emailHtml = `<div><p>A new investor update from <strong>${escapeHtmlText(
+            firmName
+          )}</strong> is ready in your secure portal:</p><p><strong>${escapeHtmlText(
+            update.title
+          )}</strong></p>${perfHtml}<p><a href="${escapeHtmlText(
+            portalUpdatesUrl
+          )}">Sign in to read update &amp; download attachments</a></p><hr><p><a href="${escapeHtmlText(
+            prefCenterUrl
+          )}">Manage email preferences</a></p></div>`;
+          emailText = `A new investor update from ${firmName} is ready in your secure portal:\n\n${update.title}${perfText}\n\nSign in to read update & download attachments: ${portalUpdatesUrl}\n\nManage email preferences: ${prefCenterUrl}`;
+        }
+
+        cleanSubject = sanitizeEmailHeaderText(update.subject);
+      }
     } catch {
       // Transient pre-send error before env.EMAIL.send: release claim back to 'queued' and retry cleanly!
       await db
@@ -355,10 +429,14 @@ export async function processEmailQueueBatch(
         subject: cleanSubject,
         text: emailText,
         html: emailHtml,
-        headers: {
-          "List-Unsubscribe": `<${oneClickUrl}>`,
-          "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-        },
+        ...(oneClickUrl
+          ? {
+              headers: {
+                "List-Unsubscribe": `<${oneClickUrl}>`,
+                "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+              },
+            }
+          : {}),
       });
     } catch (err) {
       const { code, redactedMessage } = classifyEmailError(err);
@@ -603,7 +681,8 @@ export async function runEmailMaintenanceCron(env: Env): Promise<{
     .bind(nowIso, staleSendingCutoffIso)
     .run();
 
-  // 4. Sweep stale queued rows (> 72h) so nothing silently vanishes after 4-day queue retention
+  // 4. Sweep stale queued rows (> 72h) so nothing silently vanishes after 4-day queue retention.
+  // Exclude draft updates so an interrupted draft publish can still resume cleanly later.
   const staleRes = await db
     .prepare(
       `UPDATE email_deliveries
@@ -611,7 +690,12 @@ export async function runEmailMaintenanceCron(env: Env): Promise<{
            last_error_code = 'STALE_QUEUED_EXPIRED',
            last_error_message = 'Delivery remained queued beyond 72-hour sweep window',
            updated_at = ?1
-       WHERE status = 'queued' AND queued_at < ?2`
+       WHERE status = 'queued'
+         AND queued_at < ?2
+         AND (
+           update_id IS NULL
+           OR EXISTS (SELECT 1 FROM investor_updates u WHERE u.id = email_deliveries.update_id AND u.status = 'published')
+         )`
     )
     .bind(nowIso, staleCutoffIso)
     .run();

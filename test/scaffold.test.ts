@@ -116,7 +116,7 @@ describe("Commit 1: Scaffold, Cloudflare bindings, and security headers", () => 
       status: "ok",
       app: "creinvestor",
       database: "ok",
-      schemaVersion: "0004_updates_email_docs",
+      schemaVersion: "0005_tax_center_backups",
     });
   });
 

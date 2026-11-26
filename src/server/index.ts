@@ -10,8 +10,10 @@ import { createPublicEmailRoutes } from "@server/routes/email-public";
 import { createLedgerRoutes } from "@server/routes/ledger";
 import { createPortalRoutes } from "@server/routes/portal";
 import { createSetupRoutes } from "@server/routes/setup";
+import { createTaxRoutes } from "@server/routes/tax";
 import { createUpdateRoutes } from "@server/routes/updates";
 import { triggerAuditAnchor } from "@server/security/audit-client";
+import { runOffsiteD1Backup } from "@server/security/backup-service";
 import {
   processEmailDlqBatch,
   processEmailQueueBatch,
@@ -248,6 +250,7 @@ app.route("/api/ledger", createLedgerRoutes());
 app.route("/api/updates", createUpdateRoutes());
 app.route("/api/email", createPublicEmailRoutes());
 app.route("/api/documents", createDocumentRoutes());
+app.route("/api/tax", createTaxRoutes());
 app.route("/api/portal", createPortalRoutes());
 
 app.all("/api/*", (c) => {
@@ -285,7 +288,8 @@ export default {
   ): Promise<void> {
     // M2: Branch strictly on cron expression so 03:00 daily trigger never overlaps hourly email maintenance!
     if (controller.cron === "0 3 * * *") {
-      // Daily 03:00 UTC job: reserved for Commit 6 off-site D1 JSONL R2 backups & accreditation/K-1 reminders.
+      // Daily 03:00 UTC job: paged-SELECT JSONL off-site D1 compliance copy to locked R2 (`backups/YYYY-MM-DD/<runId>/`).
+      await runOffsiteD1Backup(env, "cron").catch(() => {});
       return;
     }
 
