@@ -2,11 +2,9 @@
 
 Open-source, single-tenant commercial real estate (CRE) sponsor CRM, investor update hub, and encrypted K-1 / tax document portal built 100% on Cloudflare.
 
-Hosted reference instance: **`creinvestor.app`**
+Hosted reference instance: **`creinvestor.app`** · Documentation: **[User & Developer Docs](https://monroeresidential.github.io/creinvestor/)** (source in [`website/`](./website))
 
-[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/YOUR_ORG/creinvestor)
-
-> **Replace `YOUR_ORG/creinvestor`** with your published GitHub repository URL once pushed.
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/monroeresidential/creinvestor)
 
 ---
 
@@ -85,13 +83,26 @@ Because your GitHub repository deploys directly to a Worker with access to `ENCR
 Because **Deploy to Cloudflare** creates a new independent repository in your GitHub account (not a GitHub fork), pull upstream security updates with Git:
 
 ```bash
-git remote add upstream https://github.com/YOUR_ORG/creinvestor.git
+git remote add upstream https://github.com/monroeresidential/creinvestor.git
 git fetch upstream
 git checkout main
 git merge upstream/main
 npm ci
 npm test
 git push origin main
+```
+
+---
+
+## Documentation (Docusaurus)
+
+Full **User Guides** (deployment, CRM, K-1 tax center, LP portal, deal rooms, waterfalls, capital calls, MCP & webhooks) and **Developer / Operator Docs** (architecture, cryptography & test vectors, RBAC policy manifest, API/OAuth/MCP reference, database schema, key rotation & backups) live in [`website/`](./website):
+
+```bash
+cd website
+npm ci
+npm start        # local Docusaurus dev server
+npm run build    # production static build
 ```
 
 ---

@@ -4,6 +4,12 @@ dist/
 coverage/
 *.tsbuildinfo
 
+# Docusaurus documentation site
+website/node_modules/
+website/build/
+website/.docusaurus/
+website/.cache-loader/
+
 # Cloudflare Wrangler local state & secrets
 .wrangler/
 .dev.vars
