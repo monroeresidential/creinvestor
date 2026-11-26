@@ -106,6 +106,20 @@ export async function findReferencedEncryptedVersions(
     referenced.add(row.kv);
   }
 
+  const { results: docDekKvs } = await db
+    .prepare("SELECT DISTINCT dek_key_version AS kv FROM documents")
+    .all<{ kv: number }>();
+  for (const row of docDekKvs) {
+    referenced.add(row.kv);
+  }
+
+  const { results: docMacKvs } = await db
+    .prepare("SELECT DISTINCT meta_mac_key_version AS kv FROM documents")
+    .all<{ kv: number }>();
+  for (const row of docMacKvs) {
+    referenced.add(row.kv);
+  }
+
   return [...referenced].sort((a, b) => a - b);
 }
 

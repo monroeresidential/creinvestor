@@ -20,6 +20,8 @@ export const firmSettings = sqliteTable("firm_settings", {
   turnstileSecretKeyEnc: text("turnstile_secret_key_enc"),
   turnstileSecretKeyVersion: integer("turnstile_secret_key_version"),
   emailPreviewOffConfirmed: integer("email_preview_off_confirmed").notNull().default(0),
+  emailSenderDegradedAt: text("email_sender_degraded_at"),
+  emailSenderDegradedReason: text("email_sender_degraded_reason"),
   brandingPrimaryColor: text("branding_primary_color").notNull().default("#10b981"),
   setupStep: integer("setup_step").notNull().default(0),
   setupRecoveryConfirmedAt: text("setup_recovery_confirmed_at"),
@@ -367,5 +369,114 @@ export const transactions = sqliteTable("transactions", {
   voidToken: text("void_token"),
   postToken: text("post_token"),
   createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+});
+
+export const documents = sqliteTable("documents", {
+  id: text("id").primaryKey(),
+  r2Key: text("r2_key").notNull().unique(),
+  category: text("category").notNull(),
+  title: text("title").notNull(),
+  filename: text("filename").notNull(),
+  contentType: text("content_type").notNull(),
+  plaintextSizeBytes: integer("plaintext_size_bytes").notNull(),
+  ciphertextSizeBytes: integer("ciphertext_size_bytes").notNull(),
+  ciphertextSha256: text("ciphertext_sha256").notNull(),
+  wrappedDek: text("wrapped_dek").notNull(),
+  dekKeyVersion: integer("dek_key_version").notNull(),
+  metaMac: text("meta_mac").notNull(),
+  metaMacKeyVersion: integer("meta_mac_key_version").notNull(),
+  profileId: text("profile_id").references(() => investorProfiles.id, { onDelete: "restrict" }),
+  offeringId: text("offering_id").references(() => offerings.id, { onDelete: "set null" }),
+  taxYear: integer("tax_year"),
+  uploadedByUserId: text("uploaded_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  softDeletedAt: text("soft_deleted_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const investorUpdates = sqliteTable("investor_updates", {
+  id: text("id").primaryKey(),
+  title: text("title").notNull(),
+  subject: text("subject").notNull(),
+  bodyHtml: text("body_html").notNull(),
+  bodyText: text("body_text").notNull(),
+  audienceType: text("audience_type").notNull(),
+  offeringId: text("offering_id").references(() => offerings.id, { onDelete: "set null" }),
+  tagId: text("tag_id").references(() => tags.id, { onDelete: "set null" }),
+  includePerformanceSummary: integer("include_performance_summary").notNull().default(0),
+  emailDeliveryMode: text("email_delivery_mode").notNull().default("notification_only"),
+  status: text("status").notNull().default("draft"),
+  publishedAt: text("published_at"),
+  publishedByUserId: text("published_by_user_id").references(() => users.id, {
+    onDelete: "set null",
+  }),
+  createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const updateAttachments = sqliteTable(
+  "update_attachments",
+  {
+    updateId: text("update_id")
+      .notNull()
+      .references(() => investorUpdates.id, { onDelete: "cascade" }),
+    documentId: text("document_id")
+      .notNull()
+      .references(() => documents.id, { onDelete: "cascade" }),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.updateId, table.documentId] })]
+);
+
+export const emailDeliveries = sqliteTable("email_deliveries", {
+  id: text("id").primaryKey(),
+  updateId: text("update_id").references(() => investorUpdates.id, { onDelete: "cascade" }),
+  contactId: text("contact_id").references(() => contacts.id, { onDelete: "set null" }),
+  recipientEmail: text("recipient_email").notNull(),
+  listType: text("list_type").notNull().default("investor_updates"),
+  status: text("status").notNull().default("queued"),
+  attempts: integer("attempts").notNull().default(0),
+  lastErrorCode: text("last_error_code"),
+  lastErrorMessage: text("last_error_message"),
+  providerMessageId: text("provider_message_id"),
+  nextRetryAt: text("next_retry_at"),
+  queuedAt: text("queued_at").notNull(),
+  sentAt: text("sent_at"),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const emailUnsubscribes = sqliteTable("email_unsubscribes", {
+  id: text("id").primaryKey(),
+  email: text("email").notNull(),
+  listType: text("list_type").notNull(),
+  source: text("source").notNull(),
+  unsubscribedAt: text("unsubscribed_at").notNull(),
+});
+
+export const emailUnsubscribeTokens = sqliteTable("email_unsubscribe_tokens", {
+  id: text("id").primaryKey(),
+  tokenHash: text("token_hash").notNull().unique(),
+  email: text("email").notNull(),
+  listType: text("list_type").notNull(),
+  purpose: text("purpose").notNull(),
+  expiresAt: text("expires_at").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const investorInvites = sqliteTable("investor_invites", {
+  id: text("id").primaryKey(),
+  contactId: text("contact_id")
+    .notNull()
+    .references(() => contacts.id, { onDelete: "cascade" }),
+  email: text("email").notNull(),
+  tokenHash: text("token_hash").notNull().unique(),
+  invitedByUserId: text("invited_by_user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "restrict" }),
+  expiresAt: text("expires_at").notNull(),
+  acceptedAt: text("accepted_at"),
+  revokedAt: text("revoked_at"),
   createdAt: text("created_at").notNull(),
 });

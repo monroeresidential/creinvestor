@@ -613,7 +613,10 @@ export function createLedgerRoutes(): Hono<{ Bindings: Env; Variables: AppVariab
     const { results } = await db
       .prepare(
         `SELECT
-           t.*, o.name AS offering_name, o.slug AS offering_slug,
+           t.id, t.holding_id, t.offering_id, t.profile_id, t.tx_type, t.amount_cents,
+           t.funded_delta_cents, t.effective_date, t.status, t.reference, t.memo,
+           t.voided_at, t.created_by_user_id, t.created_at,
+           o.name AS offering_name, o.slug AS offering_slug,
            p.profile_name, p.legal_name, ct.full_name AS contact_name
          FROM transactions t
          INNER JOIN offerings o ON o.id = t.offering_id
@@ -801,8 +804,8 @@ export function createLedgerRoutes(): Hono<{ Bindings: Env; Variables: AppVariab
       const nowIso = new Date().toISOString();
       const errors: Array<{ row: number; error: string }> = [];
       let skippedCount = 0;
-      const rowBatches: D1PreparedStatement[][] = [];
-      let importedCount = 0;
+      const rowBatches: Array<{ csvRowNum: number; stmts: D1PreparedStatement[] }> = [];
+      let queuedForImportCount = 0;
 
       for (let i = 0; i < parsedCsv.rows.length; i++) {
         const rowNum = i + 2;
@@ -953,32 +956,70 @@ export function createLedgerRoutes(): Hono<{ Bindings: Env; Variables: AppVariab
           pair.push(
             db
               .prepare(
-                "UPDATE holdings SET funded_cents = funded_cents + ?1, updated_at = ?2 WHERE id = ?3 AND funded_cents + ?1 >= 0"
+                "UPDATE holdings SET funded_cents = funded_cents + ?1, updated_at = ?2 WHERE id = ?3"
               )
               .bind(deltaRes.delta, nowIso, holding.id)
           );
         }
-        rowBatches.push(pair);
-        importedCount += 1;
+        rowBatches.push({ csvRowNum: rowNum, stmts: pair });
+        queuedForImportCount += 1;
       }
 
-      if (importedCount > 0) {
+      let committedCount = 0;
+      if (queuedForImportCount > 0) {
+        const ROW_CHUNK = 50;
+        for (let start = 0; start < rowBatches.length; start += ROW_CHUNK) {
+          const slice = rowBatches.slice(start, start + ROW_CHUNK);
+          const flat = slice.flatMap((entry) => entry.stmts);
+          try {
+            await db.batch(flat);
+            committedCount += slice.length;
+          } catch (err) {
+            // M4: Audit actual committed rows (if any) and accurately report partial commit range instead of misleading "aborted".
+            if (committedCount > 0) {
+              await appendAuditLog(c.env, {
+                actorId: principal.userId,
+                actorRole: principal.role,
+                action: "ledger.transactions_imported",
+                targetType: "transaction_import",
+                targetId: null,
+                metadata: {
+                  importedCount: committedCount,
+                  skippedCount,
+                  partialFailureAtRow: slice[0]!.csvRowNum,
+                },
+              }).catch(() => {});
+            }
+            if (err instanceof Error && err.message.includes("CHECK constraint failed")) {
+              return c.json(
+                {
+                  error:
+                    committedCount > 0
+                      ? `Import partially committed ${committedCount} rows before stopping on rows ${slice[0]!.csvRowNum}-${slice[slice.length - 1]!.csvRowNum} (concurrent balance change would push funded balance below zero)`
+                      : "Import rejected: concurrent balance change would push funded balance below zero",
+                  code: "INSUFFICIENT_FUNDED_BALANCE",
+                  committedCount,
+                  failedBatchStartRow: slice[0]!.csvRowNum,
+                  failedBatchEndRow: slice[slice.length - 1]!.csvRowNum,
+                },
+                409
+              );
+            }
+            throw err;
+          }
+        }
+
         await appendAuditLog(c.env, {
           actorId: principal.userId,
           actorRole: principal.role,
           action: "ledger.transactions_imported",
           targetType: "transaction_import",
           targetId: null,
-          metadata: { importedCount, skippedCount },
+          metadata: { importedCount: committedCount, skippedCount },
         });
-        const ROW_CHUNK = 50;
-        for (let start = 0; start < rowBatches.length; start += ROW_CHUNK) {
-          const flat = rowBatches.slice(start, start + ROW_CHUNK).flat();
-          await db.batch(flat);
-        }
       }
 
-      return c.json({ ok: true, importedCount, skippedCount, errors });
+      return c.json({ ok: true, importedCount: committedCount, skippedCount, errors });
     }
   );
 
@@ -1070,16 +1111,28 @@ export function createLedgerRoutes(): Hono<{ Bindings: Env; Variables: AppVariab
     ];
 
     if (deltaRes.delta !== 0) {
+      // Omit `>= 0` in WHERE so SQLite CHECK (funded_cents >= 0) atomically rolls back the entire batch on race (N1).
       statements.push(
         db
-          .prepare(
-            "UPDATE holdings SET funded_cents = funded_cents + ?1, updated_at = ?2 WHERE id = ?3 AND funded_cents + ?1 >= 0"
-          )
+          .prepare("UPDATE holdings SET funded_cents = funded_cents + ?1, updated_at = ?2 WHERE id = ?3")
           .bind(deltaRes.delta, nowIso, holding.id)
       );
     }
 
-    await db.batch(statements);
+    try {
+      await db.batch(statements);
+    } catch (err) {
+      if (err instanceof Error && err.message.includes("CHECK constraint failed")) {
+        return c.json(
+          {
+            error: "Transaction would reduce holding funded balance below zero",
+            code: "INSUFFICIENT_FUNDED_BALANCE",
+          },
+          409
+        );
+      }
+      throw err;
+    }
     return c.json({ ok: true, id: txId }, 201);
   });
 
@@ -1172,25 +1225,40 @@ export function createLedgerRoutes(): Hono<{ Bindings: Env; Variables: AppVariab
             ),
         ];
         if (deltaRes.delta !== 0) {
+          // Let CHECK (funded_cents >= 0) abort the entire batch atomically on concurrent balance change (N1).
           statements.push(
             db
               .prepare(
                 `UPDATE holdings
                  SET funded_cents = funded_cents + ?1, updated_at = ?2
-                 WHERE id = ?3 AND funded_cents + ?1 >= 0
+                 WHERE id = ?3
                    AND EXISTS (SELECT 1 FROM transactions WHERE id = ?4 AND post_token = ?5)`
               )
               .bind(deltaRes.delta, nowIso, existing.holding_id, txId, postToken)
           );
         }
-        const batchRes = await db.batch(statements);
+        let batchRes;
+        try {
+          batchRes = await db.batch(statements);
+        } catch (err) {
+          if (err instanceof Error && err.message.includes("CHECK constraint failed")) {
+            return c.json(
+              {
+                error: "Posting this transaction would reduce holding funded balance below zero",
+                code: "INSUFFICIENT_FUNDED_BALANCE",
+              },
+              409
+            );
+          }
+          throw err;
+        }
         if ((batchRes[0]?.meta?.changes ?? 0) !== 1) {
           return c.json({ error: "Transaction was already updated concurrently" }, 409);
         }
         return c.json({ ok: true });
       }
 
-      // Transition pending/posted -> voided with strictly single-use random void_token guard (L1)
+      // Transition pending/posted -> voided with strictly single-use void_token & observed-status CAS (L1, N1)
       if (parsed.data.status === "voided") {
         if (existing.status === "voided") {
           return c.json({ error: "Transaction is already voided" }, 409);
@@ -1231,33 +1299,50 @@ export function createLedgerRoutes(): Hono<{ Bindings: Env; Variables: AppVariab
                    void_token = ?2,
                    reference = COALESCE(?3, reference),
                    memo = COALESCE(?4, memo)
-               WHERE id = ?5 AND status != 'voided'`
+               WHERE id = ?5 AND status = ?6`
             )
             .bind(
               nowIso,
               voidToken,
               parsed.data.reference ?? null,
               parsed.data.memo ?? null,
-              txId
+              txId,
+              existing.status
             ),
         ];
 
         if (existing.funded_delta_cents !== 0) {
+          // Let CHECK (funded_cents >= 0) abort the entire batch atomically on concurrent balance change (N1).
           statements.push(
             db
               .prepare(
                 `UPDATE holdings
                  SET funded_cents = funded_cents - ?1, updated_at = ?2
-                 WHERE id = ?3 AND funded_cents - ?1 >= 0
+                 WHERE id = ?3
                    AND EXISTS (SELECT 1 FROM transactions WHERE id = ?4 AND void_token = ?5)`
               )
               .bind(existing.funded_delta_cents, nowIso, existing.holding_id, txId, voidToken)
           );
         }
 
-        const batchRes = await db.batch(statements);
+        let batchRes;
+        try {
+          batchRes = await db.batch(statements);
+        } catch (err) {
+          if (err instanceof Error && err.message.includes("CHECK constraint failed")) {
+            return c.json(
+              {
+                error:
+                  "Cannot void this transaction because holding funded balance would drop below zero",
+                code: "INSUFFICIENT_FUNDED_BALANCE",
+              },
+              409
+            );
+          }
+          throw err;
+        }
         if ((batchRes[0]?.meta?.changes ?? 0) !== 1) {
-          return c.json({ error: "Transaction was already voided concurrently" }, 409);
+          return c.json({ error: "Transaction status changed concurrently; retry void" }, 409);
         }
         return c.json({ ok: true });
       }

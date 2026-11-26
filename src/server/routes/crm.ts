@@ -11,8 +11,12 @@ import {
   readCsvImportPayload,
   serializeCsv,
 } from "@server/security/csv";
+import { sanitizeEmailHeaderText, sendDirectTransactionalEmail } from "@server/security/direct-email";
+import { escapeHtmlText } from "@server/security/html-sanitize";
 import { resolveKeyRingState } from "@server/security/keyring-runtime";
 import { type AppVariables, enforceManifestPolicy } from "@server/security/policy";
+import { generateOpaqueToken } from "@server/security/sessions";
+import { sha256Hex } from "@server/security/totp";
 
 const CONTACT_STATUSES = [
   "lead",
@@ -1042,10 +1046,24 @@ export function createCrmRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
       metadata: { fields: Object.keys(parsed.data) },
     });
 
+    const emailChanged =
+      parsed.data.email !== undefined && parsed.data.email.toLowerCase() !== existing.email;
+
     binds.push(id);
     const statements: D1PreparedStatement[] = [
       db.prepare(`UPDATE contacts SET ${sets.join(", ")} WHERE id = ?${binds.length}`).bind(...binds),
     ];
+
+    // M1: Revoke all pending invites whenever a contact's email changes so an old link cannot hijack the contact.
+    if (emailChanged) {
+      statements.push(
+        db
+          .prepare(
+            "UPDATE investor_invites SET revoked_at = ?1 WHERE contact_id = ?2 AND accepted_at IS NULL AND revoked_at IS NULL"
+          )
+          .bind(nowIso, id)
+      );
+    }
 
     if (parsed.data.tagIds !== undefined) {
       statements.push(db.prepare("DELETE FROM contact_tags WHERE contact_id = ?1").bind(id));
@@ -1105,6 +1123,115 @@ export function createCrmRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
     await db.prepare("DELETE FROM contacts WHERE id = ?1").bind(id).run();
     return c.json({ ok: true });
   });
+
+  // Single-use hashed #token= LP portal onboarding invite (Plan v5 Commit 5)
+  router.post(
+    "/contacts/:id/invite",
+    enforceManifestPolicy("POST /api/crm/contacts/:id/invite"),
+    async (c) => {
+      const principal = c.get("principal")!;
+      const contactId = c.req.param("id");
+      const db = primaryDb(c.env.DB);
+
+      const contact = await db
+        .prepare("SELECT id, user_id, full_name, email FROM contacts WHERE id = ?1")
+        .bind(contactId)
+        .first<{ id: string; user_id: string | null; full_name: string; email: string }>();
+      if (!contact) return c.json({ error: "Contact not found" }, 404);
+      if (contact.user_id) {
+        return c.json({ error: "Contact already has an active portal account" }, 409);
+      }
+
+      const existingUser = await db
+        .prepare("SELECT id FROM users WHERE email = ?1")
+        .bind(contact.email.toLowerCase())
+        .first<{ id: string }>();
+      if (existingUser) {
+        return c.json(
+          { error: "A user account already exists for this contact email" },
+          409
+        );
+      }
+
+      const firm = await db
+        .prepare(
+          "SELECT firm_name, canonical_domain, sender_email, sender_name FROM firm_settings WHERE id = 'default'"
+        )
+        .first<{
+          firm_name: string | null;
+          canonical_domain: string | null;
+          sender_email: string | null;
+          sender_name: string | null;
+        }>();
+      if (!firm?.canonical_domain) {
+        return c.json({ error: "Canonical domain is not configured" }, 503);
+      }
+
+      const rawToken = generateOpaqueToken();
+      const tokenHash = await sha256Hex(`invite:${rawToken}`);
+      const inviteId = crypto.randomUUID();
+      const nowIso = new Date().toISOString();
+      const expiresIso = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+
+      await appendAuditLog(c.env, {
+        actorId: principal.userId,
+        actorRole: principal.role,
+        action: "crm.contact_invited",
+        targetType: "contact",
+        targetId: contactId,
+        metadata: { inviteId, expiresAt: expiresIso },
+      });
+
+      await db.batch([
+        db
+          .prepare(
+            "UPDATE investor_invites SET revoked_at = ?1 WHERE contact_id = ?2 AND accepted_at IS NULL AND revoked_at IS NULL"
+          )
+          .bind(nowIso, contactId),
+        db
+          .prepare(
+            `INSERT INTO investor_invites (id, contact_id, email, token_hash, invited_by_user_id, expires_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)`
+          )
+          .bind(
+            inviteId,
+            contactId,
+            contact.email.toLowerCase(),
+            tokenHash,
+            principal.userId,
+            expiresIso,
+            nowIso
+          ),
+      ]);
+
+      const firmName = sanitizeEmailHeaderText(firm.firm_name ?? "CREInvestor");
+      // Fragment (#token=...) keeps invite tokens out of Workers Logs and Referer headers.
+      const inviteUrl = `https://${firm.canonical_domain}/invite#token=${encodeURIComponent(rawToken)}`;
+      const emailRes = await sendDirectTransactionalEmail(c.env, {
+        fromEmail: firm.sender_email,
+        fromName: firm.sender_name ?? firmName,
+        toEmail: contact.email,
+        subject: `${firmName}: You are invited to your Investor Portal`,
+        text: `Hello ${contact.full_name},\n\nYou have been invited to create your ${firmName} Investor Portal account.\n\nComplete setup using this single-use link (valid for 7 days):\n${inviteUrl}\n`,
+        html: `<p>Hello ${escapeHtmlText(contact.full_name)},</p><p>You have been invited to create your <strong>${escapeHtmlText(
+          firmName
+        )}</strong> Investor Portal account.</p><p><a href="${escapeHtmlText(
+          inviteUrl
+        )}">Accept Invite &amp; Set Password</a> (valid for 7 days).</p>`,
+      });
+
+      return c.json(
+        {
+          ok: true,
+          inviteId,
+          expiresAt: expiresIso,
+          emailSent: emailRes.sent,
+          emailCode: emailRes.code ?? null,
+        },
+        201
+      );
+    }
+  );
 
   // ─────────────────────────────── INVESTOR PROFILES & ENCRYPTED TIN ───────────────────────────────
 

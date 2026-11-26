@@ -4,15 +4,21 @@ import {
   AUDIT_GENESIS_HASH,
   AUDIT_ROTATION_ACTION,
   KeyRing,
+  computeDocumentMetaMac,
   encodeHex,
   encryptField,
   parseFieldKeyVersion,
+  parseWrappedDekKeyVersion,
   reencryptField,
+  rewrapDocumentDek,
   timingSafeEqualBytes,
   verifyAuditChain,
+  verifyDocumentMetaMac,
   verifyKeyFingerprint,
   type SignedAuditChainEntry,
 } from "@server/crypto";
+import { classifyEmailError } from "@server/security/email-service";
+import { escapeHtmlText } from "@server/security/html-sanitize";
 import { utf8Encode } from "@server/crypto/encoding";
 import { primaryDb } from "@server/db/primary";
 import { FIRM_SETTINGS_ROW_UUID } from "@server/db/schema";
@@ -203,6 +209,91 @@ async function casReencryptProfileTaxId(
   throw new Error(`CAS conflict while re-encrypting investor_profiles.tax_id for ${profileId}`);
 }
 
+async function casReencryptDocumentDekAndMac(
+  db: D1DatabaseSession | D1Database,
+  ring: KeyRing,
+  docId: string
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const row = await db
+      .prepare(
+        `SELECT id, profile_id, category, r2_key, wrapped_dek, dek_key_version, meta_mac, meta_mac_key_version
+         FROM documents WHERE id = ?1`
+      )
+      .bind(docId)
+      .first<{
+        id: string;
+        profile_id: string | null;
+        category: string;
+        r2_key: string;
+        wrapped_dek: string;
+        dek_key_version: number;
+        meta_mac: string;
+        meta_mac_key_version: number;
+      }>();
+    if (!row) return false;
+
+    const macValid = await verifyDocumentMetaMac(ring, {
+      docId: row.id,
+      profileId: row.profile_id,
+      category: row.category,
+      r2Key: row.r2_key,
+      wrappedDek: row.wrapped_dek,
+      mac: row.meta_mac,
+    });
+    if (!macValid) {
+      throw new Error(`Document metadata MAC verification failed before key rotation for doc ${docId}`);
+    }
+
+    const dekVersion = parseWrappedDekKeyVersion(row.wrapped_dek);
+    const needsDek = dekVersion !== ring.activeVersion;
+    const needsMac = row.meta_mac_key_version !== ring.activeVersion || needsDek;
+    if (!needsDek && !needsMac) {
+      if (row.dek_key_version !== ring.activeVersion) {
+        await db
+          .prepare("UPDATE documents SET dek_key_version = ?1, updated_at = ?2 WHERE id = ?3 AND wrapped_dek = ?4")
+          .bind(ring.activeVersion, new Date().toISOString(), docId, row.wrapped_dek)
+          .run();
+      }
+      return false;
+    }
+
+    // D1-only re-wrap & MAC recomputation: NEVER reads R2 ciphertext (Plan v5 §3A)!
+    const nextWrappedDek = needsDek
+      ? await rewrapDocumentDek(ring, { docId: row.id, wrappedDek: row.wrapped_dek })
+      : row.wrapped_dek;
+    const nextMetaMac = await computeDocumentMetaMac(ring, {
+      docId: row.id,
+      profileId: row.profile_id,
+      category: row.category,
+      r2Key: row.r2_key,
+      wrappedDek: nextWrappedDek,
+    });
+
+    const res = await db
+      .prepare(
+        `UPDATE documents
+         SET wrapped_dek = ?1, dek_key_version = ?2, meta_mac = ?3, meta_mac_key_version = ?4, updated_at = ?5
+         WHERE id = ?6 AND wrapped_dek = ?7 AND meta_mac = ?8`
+      )
+      .bind(
+        nextWrappedDek,
+        ring.activeVersion,
+        nextMetaMac,
+        ring.activeVersion,
+        new Date().toISOString(),
+        row.id,
+        row.wrapped_dek,
+        row.meta_mac
+      )
+      .run();
+    if ((res.meta?.changes ?? 0) === 1) {
+      return true;
+    }
+  }
+  throw new Error(`CAS conflict while re-wrapping document DEK/MAC for ${docId}`);
+}
+
 /**
  * Bounded per-invocation CAS re-encryption pass (M5):
  * Processes at most `REENCRYPT_BATCH_LIMIT` rows per HTTP call so large firms never hit D1's
@@ -212,8 +303,14 @@ async function runIdempotentReencryptPass(
   db: D1DatabaseSession | D1Database,
   ring: KeyRing,
   batchLimit = REENCRYPT_BATCH_LIMIT
-): Promise<{ reencryptedCount: number; remainingOldVersions: number[]; hasMore: boolean }> {
+): Promise<{
+  reencryptedCount: number;
+  remainingOldVersions: number[];
+  hasMore: boolean;
+  integrityErrors: string[];
+}> {
   let reencryptedCount = 0;
+  const integrityErrors: string[] = [];
   let budget = Math.max(1, batchLimit);
 
   if (budget > 0 && (await casReencryptFirmTurnstile(db, ring))) {
@@ -257,12 +354,37 @@ async function runIdempotentReencryptPass(
     }
   }
 
+  if (budget > 0) {
+    const { results: docRows } = await db
+      .prepare(
+        `SELECT id FROM documents
+         WHERE dek_key_version != ?1 OR meta_mac_key_version != ?1
+         LIMIT ?2`
+      )
+      .bind(ring.activeVersion, budget)
+      .all<{ id: string }>();
+    for (const d of docRows) {
+      try {
+        if (await casReencryptDocumentDekAndMac(db, ring, d.id)) {
+          reencryptedCount += 1;
+        }
+      } catch (err) {
+        // One corrupted document must not block rotating all remaining healthy records;
+        // remainingOldVersions stays non-empty so finalize remains blocked until resolved.
+        integrityErrors.push(err instanceof Error ? err.message : `Failed doc ${d.id}`);
+      }
+      budget -= 1;
+      if (budget <= 0) break;
+    }
+  }
+
   const referenced = await findReferencedEncryptedVersions(db);
   const remainingOldVersions = referenced.filter((v) => v !== ring.activeVersion);
   return {
     reencryptedCount,
     remainingOldVersions,
     hasMore: remainingOldVersions.length > 0,
+    integrityErrors,
   };
 }
 
@@ -947,10 +1069,8 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
         ],
       });
 
-      const { reencryptedCount, remainingOldVersions, hasMore } = await runIdempotentReencryptPass(
-        db,
-        dualRing
-      );
+      const { reencryptedCount, remainingOldVersions, hasMore, integrityErrors } =
+        await runIdempotentReencryptPass(db, dualRing);
       const anchor = await triggerAuditAnchor(c.env);
 
       return c.json({
@@ -960,7 +1080,8 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
         reencryptedCount,
         remainingOldVersions,
         hasMore,
-        readyToFinalize: !hasMore,
+        integrityErrors,
+        readyToFinalize: !hasMore && integrityErrors.length === 0,
         auditAnchorKey: anchor.r2Key ?? null,
       });
     }
@@ -979,10 +1100,8 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
         );
       }
       const db = primaryDb(c.env.DB);
-      const { reencryptedCount, remainingOldVersions, hasMore } = await runIdempotentReencryptPass(
-        db,
-        keyState.ring
-      );
+      const { reencryptedCount, remainingOldVersions, hasMore, integrityErrors } =
+        await runIdempotentReencryptPass(db, keyState.ring);
       return c.json({
         ok: true,
         activeVersion: keyState.ring.activeVersion,
@@ -990,7 +1109,8 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
         reencryptedCount,
         remainingOldVersions,
         hasMore,
-        readyToFinalize: !hasMore,
+        integrityErrors,
+        readyToFinalize: !hasMore && integrityErrors.length === 0,
       });
     }
   );
@@ -1055,6 +1175,101 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
         nextStep:
           "You may now safely remove ENCRYPTION_MASTER_KEY_PREVIOUS (`npx wrangler secret delete ENCRYPTION_MASTER_KEY_PREVIOUS`).",
       });
+    }
+  );
+
+  // Send Test Email via Cloudflare Email Service + update degraded-mode state (Plan v5 Commit 5)
+  router.post(
+    "/email/test",
+    enforceManifestPolicy("POST /api/admin/security/email/test"),
+    async (c) => {
+      const principal = c.get("principal")!;
+      const body = (await c.req.json().catch(() => ({}))) as { toEmail?: unknown };
+      const targetEmail =
+        typeof body.toEmail === "string" && z.string().email().safeParse(body.toEmail.trim()).success
+          ? body.toEmail.trim().toLowerCase()
+          : principal.email;
+
+      const db = primaryDb(c.env.DB);
+      const firm = await db
+        .prepare(
+          "SELECT firm_name, sender_email, sender_name, email_preview_off_confirmed FROM firm_settings WHERE id = 'default'"
+        )
+        .first<{
+          firm_name: string | null;
+          sender_email: string | null;
+          sender_name: string | null;
+          email_preview_off_confirmed: number;
+        }>();
+
+      if (!firm?.sender_email) {
+        return c.json(
+          { error: "Configure a verified sender email in Firm Settings before sending a test email" },
+          400
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      const firmName = sanitizeEmailHeaderText(firm.firm_name ?? "CREInvestor");
+      try {
+        await c.env.EMAIL.send({
+          from: {
+            email: sanitizeEmailHeaderText(firm.sender_email),
+            name: sanitizeEmailHeaderText(firm.sender_name ?? firmName),
+          },
+          to: sanitizeEmailHeaderText(targetEmail),
+          subject: `${firmName}: Cloudflare Email Service test`,
+          text: `This is a test email from ${firmName} confirming Cloudflare Email Service sending is operational.\n\nSecurity reminder: Confirm Email Preview is turned OFF in your Cloudflare dashboard so investor emails are not retained in dashboard logs.`,
+          html: `<p>This is a test email from <strong>${escapeHtmlText(
+            firmName
+          )}</strong> confirming Cloudflare Email Service sending is operational.</p><p><strong>Security reminder:</strong> Turn <strong>Email Preview OFF</strong> in Cloudflare Dashboard &rarr; Email Service.</p>`,
+        });
+
+        await db
+          .prepare(
+            "UPDATE firm_settings SET email_sender_degraded_at = NULL, email_sender_degraded_reason = NULL, updated_at = ?1 WHERE id = 'default'"
+          )
+          .bind(nowIso)
+          .run();
+
+        await appendAuditLog(c.env, {
+          actorId: principal.userId,
+          actorRole: principal.role,
+          action: "email.test_sent",
+          targetType: "firm_settings",
+          targetId: "default",
+          metadata: { ok: true },
+        });
+
+        return c.json({
+          ok: true,
+          sentTo: targetEmail,
+          emailPreviewOffConfirmed: firm.email_preview_off_confirmed === 1,
+          warning:
+            firm.email_preview_off_confirmed === 1
+              ? null
+              : "Reminder: Turn OFF Cloudflare Email Service 'Email Preview' in your Cloudflare dashboard to avoid 7-day dashboard retention of investor emails.",
+        });
+      } catch (err) {
+        const { code, redactedMessage } = classifyEmailError(err);
+        if (code === "E_SENDER_DOMAIN_NOT_AVAILABLE") {
+          await db
+            .prepare(
+              "UPDATE firm_settings SET email_sender_degraded_at = ?1, email_sender_degraded_reason = ?2, updated_at = ?1 WHERE id = 'default'"
+            )
+            .bind(nowIso, redactedMessage)
+            .run();
+        }
+        await appendAuditLog(c.env, {
+          actorId: principal.userId,
+          actorRole: principal.role,
+          action: "email.test_failed",
+          targetType: "firm_settings",
+          targetId: "default",
+          metadata: { errorCode: code },
+        });
+        return c.json({ ok: false, error: redactedMessage, code }, 503);
+      }
     }
   );
 

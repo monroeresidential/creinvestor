@@ -8,13 +8,16 @@ import {
   Kanban,
   Layers,
   ListChecks,
+  Mail,
   Plus,
   Search,
+  Send,
   Table2,
   Tag,
   Upload,
   Users,
 } from "lucide-react";
+import { UpdatesAndDocsPanel } from "./UpdatesAndDocsPanel";
 
 interface CrmWorkspaceProps {
   userRole: string;
@@ -210,7 +213,7 @@ async function apiRequest<T>(
   return data;
 }
 
-type WorkspaceTab = "directory" | "pipelines" | "tasks" | "ledger";
+type WorkspaceTab = "directory" | "pipelines" | "tasks" | "ledger" | "updates";
 
 export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("directory");
@@ -419,7 +422,7 @@ export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
   useEffect(() => {
     if (activeTab === "pipelines") void loadPipelines();
     if (activeTab === "tasks") void loadTasks();
-    if (activeTab === "ledger") void loadLedger();
+    if (activeTab === "ledger" || activeTab === "updates") void loadLedger();
   }, [activeTab, loadPipelines, loadTasks, loadLedger]);
 
   async function handleCreateContact(e: FormEvent) {
@@ -462,6 +465,24 @@ export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
       await loadDirectory();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to create contact");
+    }
+  }
+
+  async function handleInviteContact(contactId: string) {
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ emailSent: boolean }>(`/api/crm/contacts/${contactId}/invite`, {
+        method: "POST",
+        body: {},
+      });
+      setNotice(
+        res.emailSent
+          ? "Single-use LP portal invite email sent."
+          : "Invite created, but transactional email could not be sent (check Email Service settings)."
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to invite contact");
     }
   }
 
@@ -844,6 +865,18 @@ export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
             <Layers className="h-4 w-4" />
             Offerings &amp; Ledger
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("updates")}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold ${
+              activeTab === "updates"
+                ? "bg-emerald-500 text-slate-950"
+                : "border border-slate-800 bg-slate-900/70 text-slate-300 hover:bg-slate-800"
+            }`}
+          >
+            <Mail className="h-4 w-4" />
+            Updates &amp; Docs
+          </button>
         </nav>
       </div>
 
@@ -1214,14 +1247,23 @@ export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
                 </p>
               ) : (
                 <>
-                  <div className="border-b border-slate-800 pb-3">
-                    <h3 className="text-base font-semibold text-white">
-                      {contactDetail.contact.full_name}
-                    </h3>
-                    <p className="text-xs text-slate-400">{contactDetail.contact.email}</p>
-                    <p className="mt-1 text-xs text-emerald-400">
-                      Funded AUM: {formatMoney(contactDetail.aumCents)}
-                    </p>
+                  <div className="flex items-start justify-between gap-2 border-b border-slate-800 pb-3">
+                    <div>
+                      <h3 className="text-base font-semibold text-white">
+                        {contactDetail.contact.full_name}
+                      </h3>
+                      <p className="text-xs text-slate-400">{contactDetail.contact.email}</p>
+                      <p className="mt-1 text-xs text-emerald-400">
+                        Funded AUM: {formatMoney(contactDetail.aumCents)}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void handleInviteContact(contactDetail.contact.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] text-emerald-300 hover:bg-slate-800"
+                    >
+                      <Send className="h-3 w-3" /> Invite LP
+                    </button>
                   </div>
 
                   {/* Multi-Entity Profiles + Audited Step-Up TIN Reveal */}
@@ -1941,6 +1983,9 @@ export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
             </div>
           </div>
         </div>
+      )}
+      {activeTab === "updates" && (
+        <UpdatesAndDocsPanel userRole={userRole} offerings={offerings} tags={tags} />
       )}
     </div>
   );

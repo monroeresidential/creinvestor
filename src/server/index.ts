@@ -5,9 +5,18 @@ import { applySecurityHeaders, securityHeadersMiddleware } from "@server/middlew
 import { createAdminSecurityRoutes } from "@server/routes/admin-security";
 import { createAuthRoutes } from "@server/routes/auth";
 import { createCrmRoutes } from "@server/routes/crm";
+import { createDocumentRoutes } from "@server/routes/documents";
+import { createPublicEmailRoutes } from "@server/routes/email-public";
 import { createLedgerRoutes } from "@server/routes/ledger";
+import { createPortalRoutes } from "@server/routes/portal";
 import { createSetupRoutes } from "@server/routes/setup";
+import { createUpdateRoutes } from "@server/routes/updates";
 import { triggerAuditAnchor } from "@server/security/audit-client";
+import {
+  processEmailDlqBatch,
+  processEmailQueueBatch,
+  runEmailMaintenanceCron,
+} from "@server/security/email-service";
 import { isRequestOnCanonicalDomain, validateCsrfRequest } from "@server/security/host-csrf";
 import { resolveKeyRingState } from "@server/security/keyring-runtime";
 import { type AppVariables, enforceManifestPolicy } from "@server/security/policy";
@@ -236,6 +245,10 @@ app.route("/api/auth", createAuthRoutes());
 app.route("/api/admin/security", createAdminSecurityRoutes());
 app.route("/api/crm", createCrmRoutes());
 app.route("/api/ledger", createLedgerRoutes());
+app.route("/api/updates", createUpdateRoutes());
+app.route("/api/email", createPublicEmailRoutes());
+app.route("/api/documents", createDocumentRoutes());
+app.route("/api/portal", createPortalRoutes());
 
 app.all("/api/*", (c) => {
   return c.json({ error: "Not found" }, 404);
@@ -257,17 +270,25 @@ export default {
     return app.fetch(request, env, ctx);
   },
 
-  async queue(batch: MessageBatch<EmailQueueMessage>, _env: Env): Promise<void> {
-    for (const message of batch.messages) {
-      message.ack();
+  async queue(batch: MessageBatch<EmailQueueMessage>, env: Env): Promise<void> {
+    if (batch.queue.endsWith("-dlq")) {
+      await processEmailDlqBatch(batch, env);
+      return;
     }
+    await processEmailQueueBatch(batch, env);
   },
 
   async scheduled(
-    _controller: ScheduledController,
+    controller: ScheduledController,
     env: Env,
     _ctx: ExecutionContext
   ): Promise<void> {
+    // M2: Branch strictly on cron expression so 03:00 daily trigger never overlaps hourly email maintenance!
+    if (controller.cron === "0 3 * * *") {
+      // Daily 03:00 UTC job: reserved for Commit 6 off-site D1 JSONL R2 backups & accreditation/K-1 reminders.
+      return;
+    }
+
     const db = primaryDb(env.DB);
     const nowIso = new Date().toISOString();
 
@@ -278,8 +299,12 @@ export default {
         )
         .bind(nowIso, new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString()),
       db.prepare("DELETE FROM auth_tokens WHERE expires_at < ?1").bind(nowIso),
+      db
+        .prepare("DELETE FROM investor_invites WHERE accepted_at IS NULL AND expires_at < ?1")
+        .bind(nowIso),
     ]);
 
+    await runEmailMaintenanceCron(env).catch(() => {});
     await triggerAuditAnchor(env).catch(() => {});
   },
 

@@ -56,9 +56,7 @@ export function buildCanonicalOrigin(canonicalDomain: string, request: Request, 
   return `https://${canonicalDomain}`;
 }
 
-export const CSRF_EXEMPT_PATH_PREFIXES: readonly string[] = Object.freeze([
-  "/api/public/unsubscribe/",
-]);
+export const CSRF_EXEMPT_PATH_PREFIXES: readonly string[] = Object.freeze([]);
 
 export function isCsrfExemptPath(pathname: string): boolean {
   return CSRF_EXEMPT_PATH_PREFIXES.some((prefix) => pathname.startsWith(prefix));
@@ -76,6 +74,17 @@ export function validateCsrfRequest(options: {
   }
 
   const url = new URL(options.request.url);
+
+  // RFC 8058 One-Click List-Unsubscribe POST comes directly from external mail providers
+  // with `application/x-www-form-urlencoded` and no browser Origin header.
+  // The path token is opaque, 256-bit random, hashed in D1, and scoped strictly to 1 email + 1 list.
+  if (
+    method === "POST" &&
+    /^\/api\/email\/unsubscribe\/[A-Za-z0-9_-]{32,128}$/.test(url.pathname)
+  ) {
+    return { ok: true };
+  }
+
   if (isCsrfExemptPath(url.pathname)) {
     return { ok: true };
   }

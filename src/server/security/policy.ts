@@ -54,11 +54,38 @@ export const ROUTE_POLICIES: Readonly<Record<string, RoutePolicy>> = Object.free
   // Admin Security & Key Rotation
   "GET /api/admin/security/audit-logs": "sponsor_admin",
   "PATCH /api/admin/security/settings": "step_up_sponsor_admin",
+  "POST /api/admin/security/email/test": "sponsor_admin",
   "POST /api/admin/security/key-rotation/register": "step_up_sponsor_admin",
   "POST /api/admin/security/key-rotation/activate": "step_up_sponsor_admin",
   "POST /api/admin/security/key-rotation/reencrypt": "step_up_sponsor_admin",
   "POST /api/admin/security/key-rotation/finalize": "step_up_sponsor_admin",
   "POST /api/admin/security/key-rotation/cancel": "step_up_sponsor_admin",
+
+  // LP Portal Onboarding Invites (Commit 5)
+  "POST /api/crm/contacts/:id/invite": "sponsor_any",
+  "POST /api/auth/invite/lookup": "public",
+  "POST /api/auth/invite/accept": "public",
+
+  // Investor Updates, Email Unsubscribe & Preference Center (Commit 5)
+  "GET /api/updates": "sponsor_any",
+  "POST /api/updates": "sponsor_any",
+  "PATCH /api/updates/:id": "sponsor_any",
+  "POST /api/updates/:id/publish": "sponsor_any",
+  "GET /api/updates/:id/deliveries": "sponsor_any",
+  "POST /api/email/unsubscribe/:token": "public",
+  "GET /api/email/unsubscribe/:token": "public",
+  "POST /api/email/preferences/lookup": "public",
+  "POST /api/email/preferences/update": "public",
+
+  // Encrypted General Documents (Commit 5)
+  "GET /api/documents": "sponsor_any",
+  "POST /api/documents": "sponsor_any",
+  "GET /api/documents/:id/download": "authenticated",
+  "DELETE /api/documents/:id": "sponsor_admin",
+
+  // Minimal LP Portal (Commit 5)
+  "GET /api/portal/updates": "authenticated",
+  "GET /api/portal/documents": "authenticated",
 
   // Investor CRM (Commit 4)
   "GET /api/crm/contacts": "sponsor_any",

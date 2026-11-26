@@ -38,6 +38,7 @@
     "drizzle-orm": "^0.45.4",
     "hono": "^4.13.22",
     "lucide-react": "^1.81.0",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "zod": "^4.6.7"

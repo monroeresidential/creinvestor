@@ -76,6 +76,16 @@ const resetConfirmSchema = z.object({
   newPassword: z.string().min(12).max(128),
 });
 
+const inviteLookupSchema = z.object({
+  token: z.string().min(16).max(256),
+});
+
+const inviteAcceptSchema = z.object({
+  token: z.string().min(16).max(256),
+  password: z.string().min(12).max(128),
+  turnstileToken: z.string().optional(),
+});
+
 function runInBackground(
   c: Context<{ Bindings: Env; Variables: AppVariables }>,
   promise: Promise<unknown>
@@ -1137,6 +1147,216 @@ export function createAuthRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       ]);
 
       return c.json({ ok: true, recoveryCodes: freshCodes.map((r) => r.plaintext) });
+    }
+  );
+
+  // Single-use #token= LP portal invite lookup & acceptance (Plan v5 Commit 5)
+  router.post(
+    "/invite/lookup",
+    enforceManifestPolicy("POST /api/auth/invite/lookup"),
+    async (c) => {
+      const ip = c.req.raw.headers.get("CF-Connecting-IP") ?? "unknown";
+      const ipHash = await sha256Hex(`invite:ip:${ip}`);
+      const ipLimit = await checkAuthLimiter(c.env, `invite:ip:${ipHash}`, 20);
+      if (!ipLimit.allowed) {
+        return c.json({ error: "Too many invite requests" }, 429);
+      }
+
+      const parsed = inviteLookupSchema.safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) {
+        return c.json({ error: "Invalid invite token" }, 400);
+      }
+
+      const tokenHash = await sha256Hex(`invite:${parsed.data.token}`);
+      const db = primaryDb(c.env.DB);
+      const nowIso = new Date().toISOString();
+
+      const row = await db
+        .prepare(
+          `SELECT i.id, i.email, c.full_name, f.firm_name
+           FROM investor_invites i
+           INNER JOIN contacts c ON c.id = i.contact_id
+           LEFT JOIN firm_settings f ON f.id = 'default'
+           WHERE i.token_hash = ?1
+             AND i.accepted_at IS NULL
+             AND i.revoked_at IS NULL
+             AND i.expires_at > ?2
+             AND c.user_id IS NULL
+             AND LOWER(c.email) = LOWER(i.email)`
+        )
+        .bind(tokenHash, nowIso)
+        .first<{ id: string; email: string; full_name: string; firm_name: string | null }>();
+
+      if (!row) {
+        return c.json({ error: "Invite link is invalid or expired" }, 404);
+      }
+      return c.json({
+        ok: true,
+        email: row.email,
+        fullName: row.full_name,
+        firmName: row.firm_name ?? "CREInvestor",
+      });
+    }
+  );
+
+  router.post(
+    "/invite/accept",
+    enforceManifestPolicy("POST /api/auth/invite/accept"),
+    async (c) => {
+      const ip = c.req.raw.headers.get("CF-Connecting-IP") ?? "unknown";
+      const ipHash = await sha256Hex(`invite:ip:${ip}`);
+      const ipLimit = await checkAuthLimiter(c.env, `invite:ip:${ipHash}`, 10);
+      if (!ipLimit.allowed) {
+        return c.json({ error: "Too many invite acceptance attempts" }, 429);
+      }
+
+      const parsed = inviteAcceptSchema.safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) {
+        return c.json(
+          { error: "Provide a valid invite token and a password of at least 12 characters" },
+          400
+        );
+      }
+
+      const keyState = await resolveKeyRingState(c.env);
+      const ring =
+        keyState.status === "ok" ||
+        keyState.status === "rotation_unregistered" ||
+        keyState.status === "rotation_pending" ||
+        keyState.status === "rotation_in_progress"
+          ? keyState.ring
+          : null;
+
+      const firm = await loadFirmEmailAndTurnstile(c.env);
+      const tsConfig = await resolveTurnstileConfig({
+        env: c.env,
+        ring,
+        firmSiteKey: firm?.turnstile_site_key ?? null,
+        firmSecretKeyEnc: firm?.turnstile_secret_key_enc ?? null,
+      });
+      const tsCheck = await verifyTurnstileToken({
+        request: c.req.raw,
+        env: c.env,
+        config: tsConfig,
+        token: parsed.data.turnstileToken,
+        expectedHostname: firm?.canonical_domain ?? null,
+        expectedAction: "invite_accept",
+      });
+      if (!tsCheck.ok) {
+        return c.json({ error: tsCheck.reason, code: "TURNSTILE_FAILED" }, 403);
+      }
+
+      const tokenHash = await sha256Hex(`invite:${parsed.data.token}`);
+      const db = primaryDb(c.env.DB);
+      const nowIso = new Date().toISOString();
+
+      const invite = await db
+        .prepare(
+          `SELECT i.id, i.contact_id, i.email, c.full_name, c.user_id
+           FROM investor_invites i
+           INNER JOIN contacts c ON c.id = i.contact_id
+           WHERE i.token_hash = ?1
+             AND i.accepted_at IS NULL
+             AND i.revoked_at IS NULL
+             AND i.expires_at > ?2
+             AND LOWER(c.email) = LOWER(i.email)`
+        )
+        .bind(tokenHash, nowIso)
+        .first<{
+          id: string;
+          contact_id: string;
+          email: string;
+          full_name: string;
+          user_id: string | null;
+        }>();
+
+      if (!invite) {
+        return c.json({ error: "Invite link is invalid or expired" }, 400);
+      }
+      if (invite.user_id) {
+        return c.json({ error: "This contact is already linked to a portal account" }, 409);
+      }
+
+      const passwordHash = await hashPassword(parsed.data.password);
+      const newUserId = crypto.randomUUID();
+
+      // Atomic batch guarded by `accepted_at = ?1` AND `LOWER(c.email) = LOWER(i.email)` (M1).
+      let batchRes;
+      try {
+        batchRes = await db.batch([
+          db
+            .prepare(
+              `UPDATE investor_invites
+               SET accepted_at = ?1
+               WHERE id = ?2
+                 AND accepted_at IS NULL
+                 AND revoked_at IS NULL
+                 AND expires_at > ?1
+                 AND EXISTS (
+                   SELECT 1 FROM contacts c
+                   WHERE c.id = investor_invites.contact_id
+                     AND c.user_id IS NULL
+                     AND LOWER(c.email) = LOWER(investor_invites.email)
+                 )`
+            )
+            .bind(nowIso, invite.id),
+          db
+            .prepare(
+              `INSERT INTO users (id, email, full_name, role, password_hash, totp_enabled, email_verified_at, is_active, created_at, updated_at)
+               SELECT ?1, ?2, ?3, 'investor', ?4, 0, ?5, 1, ?5, ?5
+               WHERE EXISTS (SELECT 1 FROM investor_invites WHERE id = ?6 AND accepted_at = ?5)`
+            )
+            .bind(newUserId, invite.email.toLowerCase(), invite.full_name, passwordHash, nowIso, invite.id),
+          db
+            .prepare(
+              `UPDATE contacts
+               SET user_id = ?1, updated_at = ?2
+               WHERE id = ?3 AND user_id IS NULL AND LOWER(email) = LOWER(?4)
+                 AND EXISTS (SELECT 1 FROM investor_invites WHERE id = ?5 AND accepted_at = ?2)`
+            )
+            .bind(newUserId, nowIso, invite.contact_id, invite.email, invite.id),
+        ]);
+      } catch (err) {
+        if (err instanceof Error && err.message.includes("UNIQUE constraint failed")) {
+          return c.json({ error: "An account with this email already exists" }, 409);
+        }
+        throw err;
+      }
+
+      if ((batchRes[0]?.meta?.changes ?? 0) !== 1) {
+        return c.json({ error: "Invite has already been used" }, 409);
+      }
+
+      const session = await createSession({
+        env: c.env,
+        userId: newUserId,
+        request: c.req.raw,
+        ring,
+        mfaVerified: true,
+      });
+
+      await appendAuditLog(c.env, {
+        actorId: newUserId,
+        actorRole: "investor",
+        action: "auth.invite_accepted",
+        targetType: "contact",
+        targetId: invite.contact_id,
+        metadata: { inviteId: invite.id },
+      }).catch(() => {});
+
+      c.header("Set-Cookie", session.setCookie);
+      return c.json(
+        {
+          ok: true,
+          user: {
+            id: newUserId,
+            email: invite.email.toLowerCase(),
+            fullName: invite.full_name,
+            role: "investor",
+          },
+        },
+        201
+      );
     }
   );
 

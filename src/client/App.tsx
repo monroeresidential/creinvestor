@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Building2, KeyRound, Lock, Mail, ShieldAlert, ShieldCheck, Users } from "lucide-react";
+import { Building2, KeyRound, ShieldAlert, ShieldCheck } from "lucide-react";
 import { TurnstileWidget } from "./TurnstileWidget";
 import { CrmWorkspace } from "./components/CrmWorkspace";
+import { InvestorPortal } from "./components/InvestorPortal";
 
 interface AppStatus {
   setupStep: number;
@@ -28,17 +29,17 @@ interface MeResponse {
   allowedStepUpMethods: Array<"totp" | "email_otp" | "passkey">;
 }
 
-function consumeFragmentResetToken(): string | null {
+function consumeFragmentToken(expectedPrefix: string): string | null {
   if (typeof window === "undefined") return null;
-  if (!window.location.pathname.startsWith("/reset-password")) return null;
+  if (!window.location.pathname.startsWith(expectedPrefix)) return null;
   const hash = window.location.hash.startsWith("#")
     ? window.location.hash.slice(1)
     : window.location.hash;
   const params = new URLSearchParams(hash);
   const token = params.get("token");
   if (token) {
-    // Strip sensitive token from URL fragment immediately so it never stays in browser history (H3).
-    window.history.replaceState(null, "", "/reset-password");
+    // Strip sensitive token from URL fragment immediately so it never stays in browser history.
+    window.history.replaceState(null, "", expectedPrefix);
     return token;
   }
   return null;
@@ -50,11 +51,27 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Route view for password reset
+  // Route views for fragment-token flows (/reset-password, /invite, /preferences)
   const [isResetConfirmView, setIsResetConfirmView] = useState<boolean>(() =>
     typeof window !== "undefined" && window.location.pathname.startsWith("/reset-password")
   );
-  const [resetToken, setResetToken] = useState<string>(() => consumeFragmentResetToken() ?? "");
+  const [resetToken, setResetToken] = useState<string>(
+    () => consumeFragmentToken("/reset-password") ?? ""
+  );
+  const [isInviteView, setIsInviteView] = useState<boolean>(() =>
+    typeof window !== "undefined" && window.location.pathname.startsWith("/invite")
+  );
+  const [inviteToken] = useState<string>(() => consumeFragmentToken("/invite") ?? "");
+  const [invitePassword, setInvitePassword] = useState("");
+  const [isPreferencesView, setIsPreferencesView] = useState<boolean>(() =>
+    typeof window !== "undefined" && window.location.pathname.startsWith("/preferences")
+  );
+  const [prefToken] = useState<string>(() => consumeFragmentToken("/preferences") ?? "");
+  const [prefState, setPrefState] = useState<{
+    maskedEmail: string;
+    investorUpdatesOptOut: boolean;
+    marketingProspectsOptOut: boolean;
+  } | null>(null);
   const [resetNewPassword, setResetNewPassword] = useState("");
   const [showForgotPassword, setShowForgotPassword] = useState(false);
   const [forgotEmail, setForgotEmail] = useState("");
@@ -112,6 +129,70 @@ export function App() {
   useEffect(() => {
     void refreshState();
   }, []);
+
+  useEffect(() => {
+    if (!isPreferencesView || !prefToken) return;
+    async function loadPrefs() {
+      try {
+        const res = await fetch("/api/email/preferences/lookup", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: prefToken }),
+        });
+        if (res.ok) {
+          const data = (await res.json()) as {
+            maskedEmail: string;
+            preferences: { investorUpdatesOptOut: boolean; marketingProspectsOptOut: boolean };
+          };
+          setPrefState({
+            maskedEmail: data.maskedEmail,
+            investorUpdatesOptOut: data.preferences.investorUpdatesOptOut,
+            marketingProspectsOptOut: data.preferences.marketingProspectsOptOut,
+          });
+        } else {
+          setError("Email preference link is invalid or expired.");
+        }
+      } catch {
+        setError("Unable to load email preferences.");
+      }
+    }
+    void loadPrefs();
+  }, [isPreferencesView, prefToken]);
+
+  async function handleAcceptInvite(e: FormEvent) {
+    e.preventDefault();
+    try {
+      await postJson("/api/auth/invite/accept", {
+        token: inviteToken,
+        password: invitePassword,
+        turnstileToken: turnstileToken || undefined,
+      });
+      setInvitePassword("");
+      setIsInviteView(false);
+      window.history.replaceState(null, "", "/app/updates");
+      setNotice("Account activated! Welcome to your Investor Portal.");
+      await refreshState();
+    } catch (err) {
+      setTurnstileToken("");
+      setTurnstileResetCounter((c) => c + 1);
+      setError(err instanceof Error ? err.message : "Failed to accept invite");
+    }
+  }
+
+  async function handleSavePreferences(e: FormEvent) {
+    e.preventDefault();
+    if (!prefState) return;
+    try {
+      await postJson("/api/email/preferences/update", {
+        token: prefToken,
+        investorUpdatesOptOut: prefState.investorUpdatesOptOut,
+        marketingProspectsOptOut: prefState.marketingProspectsOptOut,
+      });
+      setNotice("Email preferences saved.");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Failed to update preferences");
+    }
+  }
 
   async function postJson<T>(url: string, body: Record<string, unknown>): Promise<T> {
     setError(null);
@@ -745,7 +826,90 @@ export function App() {
           </section>
         )}
 
-        {!isResetConfirmView && me && me.mfaVerified && (
+        {isInviteView && (
+          <section className="mx-auto max-w-md rounded-xl border border-slate-800 bg-slate-900/70 p-6">
+            <h1 className="text-lg font-semibold text-white">Accept Investor Portal Invite</h1>
+            <p className="mt-1 text-sm text-slate-400">
+              Choose a strong password (12+ characters) to activate your portal account.
+            </p>
+            <form onSubmit={handleAcceptInvite} className="mt-5 space-y-4">
+              <input
+                type="password"
+                required
+                minLength={12}
+                value={invitePassword}
+                onChange={(e) => setInvitePassword(e.target.value)}
+                placeholder="New password (min 12 chars)"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-white"
+              />
+              <TurnstileWidget
+                siteKey={status?.turnstileSiteKey ?? null}
+                action="invite_accept"
+                onToken={setTurnstileToken}
+                resetSignal={turnstileResetCounter}
+              />
+              <button
+                type="submit"
+                className="w-full rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400"
+              >
+                Activate Account
+              </button>
+            </form>
+          </section>
+        )}
+
+        {isPreferencesView && (
+          <section className="mx-auto max-w-md rounded-xl border border-slate-800 bg-slate-900/70 p-6 space-y-4">
+            <h1 className="text-lg font-semibold text-white">Email Preferences</h1>
+            {prefState ? (
+              <form onSubmit={handleSavePreferences} className="space-y-4 text-sm text-slate-200">
+                <p className="text-xs text-slate-400">Preferences for {prefState.maskedEmail}</p>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={prefState.investorUpdatesOptOut}
+                    onChange={(e) =>
+                      setPrefState((p) => (p ? { ...p, investorUpdatesOptOut: e.target.checked } : p))
+                    }
+                  />
+                  Opt out of Investor Update emails
+                </label>
+                <label className="flex items-center gap-2">
+                  <input
+                    type="checkbox"
+                    checked={prefState.marketingProspectsOptOut}
+                    onChange={(e) =>
+                      setPrefState((p) =>
+                        p ? { ...p, marketingProspectsOptOut: e.target.checked } : p
+                      )
+                    }
+                  />
+                  Opt out of Prospect / New Offering emails
+                </label>
+                <button
+                  type="submit"
+                  className="w-full rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950"
+                >
+                  Save Preferences
+                </button>
+              </form>
+            ) : (
+              <p className="text-xs text-slate-400">Loading preferences...</p>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setIsPreferencesView(false);
+                window.history.replaceState(null, "", "/");
+              }}
+              className="text-xs text-slate-400 hover:underline"
+            >
+              Return to Sign In
+            </button>
+          </section>
+        )}
+
+        {!isResetConfirmView && !isInviteView && !isPreferencesView && me && me.mfaVerified && (
           <section className="space-y-8">
             <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-5 py-4">
               <div className="flex items-center gap-3">
@@ -794,29 +958,7 @@ export function App() {
             {me.user.role === "sponsor_admin" || me.user.role === "sponsor_member" ? (
               <CrmWorkspace userRole={me.user.role} stepUpValid={me.stepUpValid} />
             ) : (
-              <div className="grid gap-5 sm:grid-cols-3">
-                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                  <Users className="h-5 w-5 text-emerald-400" />
-                  <h2 className="mt-3 text-sm font-semibold text-white">Investor Portal</h2>
-                  <p className="mt-1.5 text-sm text-slate-400">
-                    Your investor updates, encrypted documents, and portfolio summary.
-                  </p>
-                </div>
-                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                  <Mail className="h-5 w-5 text-emerald-400" />
-                  <h2 className="mt-3 text-sm font-semibold text-white">Investor Updates</h2>
-                  <p className="mt-1.5 text-sm text-slate-400">
-                    Quarterly reports and sponsor announcements.
-                  </p>
-                </div>
-                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                  <Lock className="h-5 w-5 text-emerald-400" />
-                  <h2 className="mt-3 text-sm font-semibold text-white">Encrypted K-1 Vault</h2>
-                  <p className="mt-1.5 text-sm text-slate-400">
-                    Step-up protected tax documents and K-1 statements.
-                  </p>
-                </div>
-              </div>
+              <InvestorPortal />
             )}
           </section>
         )}
