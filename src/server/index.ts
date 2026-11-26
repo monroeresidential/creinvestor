@@ -4,10 +4,12 @@ import type { EmailQueueMessage, Env } from "@server/env";
 import { applySecurityHeaders, securityHeadersMiddleware } from "@server/middleware/security-headers";
 import { createAdminSecurityRoutes } from "@server/routes/admin-security";
 import { createAuthRoutes } from "@server/routes/auth";
+import { createBankAccountRoutes } from "@server/routes/bank-accounts";
 import { createCrmRoutes } from "@server/routes/crm";
 import { createDocumentRoutes } from "@server/routes/documents";
 import { createPublicEmailRoutes } from "@server/routes/email-public";
 import { createLedgerRoutes } from "@server/routes/ledger";
+import { createPasskeyRoutes } from "@server/routes/passkeys";
 import { createPortalRoutes } from "@server/routes/portal";
 import { createSetupRoutes } from "@server/routes/setup";
 import { createTaxRoutes } from "@server/routes/tax";
@@ -20,6 +22,7 @@ import {
   runEmailMaintenanceCron,
 } from "@server/security/email-service";
 import { isRequestOnCanonicalDomain, validateCsrfRequest } from "@server/security/host-csrf";
+import { handleInboundSubdomainEmail } from "@server/security/inbound-email";
 import { resolveKeyRingState } from "@server/security/keyring-runtime";
 import { type AppVariables, enforceManifestPolicy } from "@server/security/policy";
 import { resolvePublicTurnstileSiteKey } from "@server/security/turnstile";
@@ -243,6 +246,7 @@ app.get("/api/status", enforceManifestPolicy("GET /api/status"), async (c) => {
 });
 
 app.route("/api/setup", createSetupRoutes());
+app.route("/api/auth/passkeys", createPasskeyRoutes());
 app.route("/api/auth", createAuthRoutes());
 app.route("/api/admin/security", createAdminSecurityRoutes());
 app.route("/api/crm", createCrmRoutes());
@@ -251,6 +255,7 @@ app.route("/api/updates", createUpdateRoutes());
 app.route("/api/email", createPublicEmailRoutes());
 app.route("/api/documents", createDocumentRoutes());
 app.route("/api/tax", createTaxRoutes());
+app.route("/api/bank-accounts", createBankAccountRoutes());
 app.route("/api/portal", createPortalRoutes());
 
 app.all("/api/*", (c) => {
@@ -306,6 +311,10 @@ export default {
       db
         .prepare("DELETE FROM investor_invites WHERE accepted_at IS NULL AND expires_at < ?1")
         .bind(nowIso),
+      db.prepare("DELETE FROM webauthn_challenges WHERE expires_at < ?1").bind(nowIso),
+      db
+        .prepare("DELETE FROM email_change_requests WHERE completed_at IS NULL AND expires_at < ?1")
+        .bind(nowIso),
     ]);
 
     await runEmailMaintenanceCron(env).catch(() => {});
@@ -313,10 +322,10 @@ export default {
   },
 
   async email(
-    _message: ForwardableEmailMessage,
-    _env: Env,
+    message: ForwardableEmailMessage,
+    env: Env,
     _ctx: ExecutionContext
   ): Promise<void> {
-    // Commit 7 implements inbound reply subdomain ingestion into CRM activity timeline.
+    await handleInboundSubdomainEmail(message, env);
   },
 } satisfies ExportedHandler<Env, EmailQueueMessage>;

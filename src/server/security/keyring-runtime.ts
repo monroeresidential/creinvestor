@@ -120,6 +120,13 @@ export async function findReferencedEncryptedVersions(
     referenced.add(row.kv);
   }
 
+  const { results: bankKvs } = await db
+    .prepare("SELECT DISTINCT bank_key_version AS kv FROM bank_accounts")
+    .all<{ kv: number }>();
+  for (const row of bankKvs) {
+    referenced.add(row.kv);
+  }
+
   return [...referenced].sort((a, b) => a - b);
 }
 

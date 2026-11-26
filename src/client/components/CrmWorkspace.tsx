@@ -18,6 +18,7 @@ import {
   Upload,
   Users,
 } from "lucide-react";
+import { SponsorBankVerifications } from "./SponsorBankVerifications";
 import { TaxCenterPanel } from "./TaxCenterPanel";
 import { UpdatesAndDocsPanel } from "./UpdatesAndDocsPanel";
 
@@ -1996,6 +1997,8 @@ export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
               </table>
             </div>
           </div>
+
+          <SponsorBankVerifications userRole={userRole} stepUpValid={stepUpValid} />
         </div>
       )}
       {activeTab === "updates" && (

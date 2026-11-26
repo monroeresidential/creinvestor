@@ -3,6 +3,7 @@ import { Building2, KeyRound, ShieldAlert, ShieldCheck } from "lucide-react";
 import { TurnstileWidget } from "./TurnstileWidget";
 import { CrmWorkspace } from "./components/CrmWorkspace";
 import { InvestorPortal } from "./components/InvestorPortal";
+import { isWebAuthnSupported, runPasskeyAssertionInBrowser } from "./lib/webauthn-browser";
 
 interface AppStatus {
   setupStep: number;
@@ -23,6 +24,7 @@ interface MeResponse {
     role: string;
     totpEnabled: boolean;
     totpLocked: boolean;
+    passkeyCount?: number;
   };
   mfaVerified: boolean;
   stepUpValid: boolean;
@@ -72,6 +74,14 @@ export function App() {
     investorUpdatesOptOut: boolean;
     marketingProspectsOptOut: boolean;
   } | null>(null);
+  const [isEmailChangeView, setIsEmailChangeView] = useState<boolean>(() =>
+    typeof window !== "undefined" && window.location.pathname.startsWith("/confirm-email-change")
+  );
+  const [emailChangeToken] = useState<string>(
+    () => consumeFragmentToken("/confirm-email-change") ?? ""
+  );
+  const [emailChangeStatus, setEmailChangeStatus] = useState<string | null>(null);
+  const [portalViewMode, setPortalViewMode] = useState<"sponsor" | "investor">("sponsor");
   const [resetNewPassword, setResetNewPassword] = useState("");
   const [showForgotPassword, setShowForgotPassword] = useState(false);
   const [forgotEmail, setForgotEmail] = useState("");
@@ -129,6 +139,63 @@ export function App() {
   useEffect(() => {
     void refreshState();
   }, []);
+
+  useEffect(() => {
+    if (!isEmailChangeView || !emailChangeToken) return;
+    async function confirmEmailChange() {
+      try {
+        const res = await fetch("/api/auth/email-change/confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token: emailChangeToken }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          error?: string;
+          completed?: boolean;
+          remainingSide?: string;
+          message?: string;
+        };
+        if (!res.ok) {
+          setEmailChangeStatus(data.error ?? "Email change confirmation failed.");
+          return;
+        }
+        setEmailChangeStatus(
+          data.completed
+            ? data.message ?? "Email address updated. Please sign in with your new email."
+            : `Confirmed! Please also click the confirmation link sent to your ${
+                data.remainingSide === "new_email" ? "new" : "current"
+              } email address.`
+        );
+      } catch {
+        setEmailChangeStatus("Unable to confirm email change.");
+      }
+    }
+    void confirmEmailChange();
+  }, [isEmailChangeView, emailChangeToken]);
+
+  async function handlePasskeyLogin() {
+    setError(null);
+    setNotice(null);
+    try {
+      await runPasskeyAssertionInBrowser("login", loginEmail || undefined);
+      setNotice("Signed in with Passkey.");
+      await refreshState();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Passkey sign-in failed");
+    }
+  }
+
+  async function handlePasskeyStepUp() {
+    setError(null);
+    setNotice(null);
+    try {
+      await runPasskeyAssertionInBrowser("step_up");
+      setNotice("Passkey verification complete.");
+      await refreshState();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Passkey verification failed");
+    }
+  }
 
   useEffect(() => {
     if (!isPreferencesView || !prefToken) return;
@@ -677,7 +744,7 @@ export function App() {
           </section>
         )}
 
-        {!isResetConfirmView && status?.setupCompleted && !me && !showForgotPassword && (
+        {!isResetConfirmView && !isInviteView && !isPreferencesView && !isEmailChangeView && status?.setupCompleted && !me && !showForgotPassword && (
           <section className="mx-auto max-w-md rounded-xl border border-slate-800 bg-slate-900/70 p-6">
             <h1 className="text-lg font-semibold text-white">Sign In</h1>
             <p className="mt-1 text-sm text-slate-400">
@@ -717,6 +784,16 @@ export function App() {
                 Continue
               </button>
             </form>
+            {isWebAuthnSupported() && (
+              <button
+                type="button"
+                onClick={() => void handlePasskeyLogin()}
+                className="mt-3 flex w-full items-center justify-center gap-2 rounded-lg border border-slate-700 bg-slate-950 px-4 py-2 text-xs font-semibold text-slate-200 hover:bg-slate-800"
+              >
+                <KeyRound className="h-3.5 w-3.5 text-emerald-400" />
+                Sign in with Passkey
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -774,14 +851,28 @@ export function App() {
         )}
 
         {!isResetConfirmView && me && !me.mfaVerified && (
-          <section className="mx-auto max-w-md rounded-xl border border-slate-800 bg-slate-900/70 p-6">
-            <h1 className="text-lg font-semibold text-white">Two-Factor Authentication</h1>
-            <p className="mt-1 text-sm text-slate-400">
-              {me.user.totpLocked
-                ? "TOTP is locked after repeated failed attempts. Enter a single-use recovery code to unlock."
-                : `Verify your authenticator code or a single-use recovery code for ${me.user.email}.`}
-            </p>
-            <form onSubmit={handleMfaVerify} className="mt-5 space-y-4">
+          <section className="mx-auto max-w-md rounded-xl border border-slate-800 bg-slate-900/70 p-6 space-y-4">
+            <div>
+              <h1 className="text-lg font-semibold text-white">Two-Factor Authentication</h1>
+              <p className="mt-1 text-sm text-slate-400">
+                {me.user.totpLocked
+                  ? "TOTP is locked after repeated failed attempts. Enter a single-use recovery code to unlock."
+                  : `Complete second-factor verification for ${me.user.email}.`}
+              </p>
+            </div>
+            {(me.allowedStepUpMethods.includes("passkey") || (me.user.passkeyCount ?? 0) > 0) &&
+              isWebAuthnSupported() && (
+                <button
+                  type="button"
+                  onClick={() => void handlePasskeyStepUp()}
+                  className="flex w-full items-center justify-center gap-2 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-semibold text-slate-950 hover:bg-emerald-400"
+                >
+                  <KeyRound className="h-4 w-4" />
+                  Verify with Passkey
+                </button>
+              )}
+            {me.user.totpEnabled && (
+            <form onSubmit={handleMfaVerify} className="space-y-4">
               <div className="flex gap-2 text-xs">
                 {!me.user.totpLocked && (
                   <button
@@ -823,6 +914,7 @@ export function App() {
                 Verify &amp; Enter Portal
               </button>
             </form>
+            )}
           </section>
         )}
 
@@ -909,9 +1001,29 @@ export function App() {
           </section>
         )}
 
-        {!isResetConfirmView && !isInviteView && !isPreferencesView && me && me.mfaVerified && (
+        {isEmailChangeView && (
+          <section className="mx-auto max-w-md rounded-xl border border-slate-800 bg-slate-900/70 p-6 space-y-4">
+            <h1 className="text-lg font-semibold text-white">Email Address Confirmation</h1>
+            <p className="text-xs text-slate-300">
+              {emailChangeStatus ?? "Verifying confirmation link..."}
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setIsEmailChangeView(false);
+                window.history.replaceState(null, "", "/");
+                void refreshState();
+              }}
+              className="rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-slate-950"
+            >
+              Return to Sign In
+            </button>
+          </section>
+        )}
+
+        {!isResetConfirmView && !isInviteView && !isPreferencesView && !isEmailChangeView && me && me.mfaVerified && (
           <section className="space-y-8">
-            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-5 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-5 py-4 print:hidden">
               <div className="flex items-center gap-3">
                 <ShieldCheck className="h-5 w-5 text-emerald-400" />
                 <div>
@@ -924,38 +1036,83 @@ export function App() {
                   </p>
                 </div>
               </div>
-              {!me.stepUpValid && (
-                <form onSubmit={handleStepUpVerify} className="flex items-center gap-2">
-                  {me.allowedStepUpMethods.includes("email_otp") && (
+              <div className="flex flex-wrap items-center gap-2">
+                {(me.user.role === "sponsor_admin" || me.user.role === "sponsor_member") && (
+                  <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-0.5 text-xs">
                     <button
                       type="button"
-                      onClick={handleRequestEmailOtp}
-                      className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+                      onClick={() => setPortalViewMode("sponsor")}
+                      className={`rounded-md px-2.5 py-1 font-medium ${
+                        portalViewMode === "sponsor"
+                          ? "bg-emerald-500 text-slate-950"
+                          : "text-slate-300 hover:text-white"
+                      }`}
                     >
-                      Send Email OTP
+                      Sponsor View
                     </button>
-                  )}
-                  <input
-                    type="text"
-                    required
-                    value={stepUpCode}
-                    onChange={(e) => setStepUpCode(e.target.value)}
-                    placeholder={
-                      me.allowedStepUpMethods.includes("totp") ? "6-digit TOTP" : "6-digit Email OTP"
-                    }
-                    className="w-36 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
-                  />
-                  <button
-                    type="submit"
-                    className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
-                  >
-                    Step-Up Verify
-                  </button>
-                </form>
-              )}
+                    <button
+                      type="button"
+                      onClick={() => setPortalViewMode("investor")}
+                      className={`rounded-md px-2.5 py-1 font-medium ${
+                        portalViewMode === "investor"
+                          ? "bg-emerald-500 text-slate-950"
+                          : "text-slate-300 hover:text-white"
+                      }`}
+                    >
+                      Investor View
+                    </button>
+                  </div>
+                )}
+                {!me.stepUpValid && (
+                  <form onSubmit={handleStepUpVerify} className="flex flex-wrap items-center gap-2">
+                    {me.allowedStepUpMethods.includes("passkey") && isWebAuthnSupported() && (
+                      <button
+                        type="button"
+                        onClick={() => void handlePasskeyStepUp()}
+                        className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-500/20"
+                      >
+                        <KeyRound className="h-3.5 w-3.5" /> Verify with Passkey
+                      </button>
+                    )}
+                    {me.allowedStepUpMethods.includes("email_otp") && (
+                      <button
+                        type="button"
+                        onClick={handleRequestEmailOtp}
+                        className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-800"
+                      >
+                        Send Email OTP
+                      </button>
+                    )}
+                    {(me.allowedStepUpMethods.includes("totp") ||
+                      me.allowedStepUpMethods.includes("email_otp")) && (
+                      <>
+                        <input
+                          type="text"
+                          required
+                          value={stepUpCode}
+                          onChange={(e) => setStepUpCode(e.target.value)}
+                          placeholder={
+                            me.allowedStepUpMethods.includes("totp")
+                              ? "6-digit TOTP"
+                              : "6-digit Email OTP"
+                          }
+                          className="w-36 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-white"
+                        />
+                        <button
+                          type="submit"
+                          className="rounded-lg bg-emerald-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-emerald-400"
+                        >
+                          Step-Up Verify
+                        </button>
+                      </>
+                    )}
+                  </form>
+                )}
+              </div>
             </div>
 
-            {me.user.role === "sponsor_admin" || me.user.role === "sponsor_member" ? (
+            {(me.user.role === "sponsor_admin" || me.user.role === "sponsor_member") &&
+            portalViewMode === "sponsor" ? (
               <CrmWorkspace userRole={me.user.role} stepUpValid={me.stepUpValid} />
             ) : (
               <InvestorPortal />

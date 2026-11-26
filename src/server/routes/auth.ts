@@ -11,6 +11,7 @@ import {
   buildTotpLockedAlertTemplate,
   sendDirectTransactionalEmail,
 } from "@server/security/direct-email";
+import { escapeHtmlText } from "@server/security/html-sanitize";
 import { resolveKeyRingState } from "@server/security/keyring-runtime";
 import {
   hashPassword,
@@ -321,18 +322,21 @@ export function createAuthRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       });
     }
 
+    const allowedMfaMethods: string[] = [];
+    if (requiresMfa) {
+      if (user.passkey_count > 0) allowedMfaMethods.push("passkey");
+      if (user.totp_enabled === 1) {
+        if (!user.totp_locked_at) allowedMfaMethods.push("totp");
+        allowedMfaMethods.push("recovery_code");
+      }
+    }
+
     c.header("Set-Cookie", session.setCookie);
     return c.json({
       ok: true,
       mfaRequired: requiresMfa,
       totpLocked: Boolean(user.totp_locked_at),
-      allowedMfaMethods: requiresMfa
-        ? user.totp_enabled === 1
-          ? user.totp_locked_at
-            ? ["recovery_code"]
-            : ["totp", "recovery_code"]
-          : []
-        : [],
+      allowedMfaMethods,
       user: {
         id: user.id,
         email: user.email,
@@ -1392,6 +1396,396 @@ export function createAuthRoutes(): Hono<{ Bindings: Env; Variables: AppVariable
       allowedStepUpMethods: allowedStepUpMethods(principal),
     });
   });
+
+  // ─────────────────────── Commit 7: Active Sessions Management ───────────────────────
+
+  router.get("/sessions", enforceManifestPolicy("GET /api/auth/sessions"), async (c) => {
+    const principal = c.get("principal")!;
+    const db = primaryDb(c.env.DB);
+    const nowIso = new Date().toISOString();
+    const { results } = await db
+      .prepare(
+        `SELECT id, user_agent, last_seen_at, idle_expires_at, absolute_expires_at, created_at, step_up_method
+         FROM sessions
+         WHERE user_id = ?1 AND revoked_at IS NULL AND idle_expires_at > ?2 AND absolute_expires_at > ?2
+         ORDER BY last_seen_at DESC LIMIT 50`
+      )
+      .bind(principal.userId, nowIso)
+      .all<{
+        id: string;
+        user_agent: string | null;
+        last_seen_at: string;
+        idle_expires_at: string;
+        absolute_expires_at: string;
+        created_at: string;
+        step_up_method: string | null;
+      }>();
+
+    return c.json({
+      sessions: results.map((s) => ({
+        id: s.id,
+        userAgent: s.user_agent,
+        lastSeenAt: s.last_seen_at,
+        idleExpiresAt: s.idle_expires_at,
+        absoluteExpiresAt: s.absolute_expires_at,
+        createdAt: s.created_at,
+        stepUpMethod: s.step_up_method,
+        isCurrent: s.id === principal.sessionId,
+      })),
+    });
+  });
+
+  router.delete("/sessions/:id", enforceManifestPolicy("DELETE /api/auth/sessions/:id"), async (c) => {
+    const principal = c.get("principal")!;
+    const targetSessionId = c.req.param("id");
+    const db = primaryDb(c.env.DB);
+    const nowIso = new Date().toISOString();
+
+    const res = await db
+      .prepare(
+        "UPDATE sessions SET revoked_at = ?1 WHERE id = ?2 AND user_id = ?3 AND revoked_at IS NULL"
+      )
+      .bind(nowIso, targetSessionId, principal.userId)
+      .run();
+    if ((res.meta?.changes ?? 0) !== 1) {
+      return c.json({ error: "Active session not found" }, 404);
+    }
+
+    await appendAuditLog(c.env, {
+      actorId: principal.userId,
+      actorRole: principal.role,
+      action: "auth.session_revoked",
+      targetType: "session",
+      targetId: targetSessionId,
+      metadata: { isCurrent: targetSessionId === principal.sessionId },
+    });
+
+    if (targetSessionId === principal.sessionId) {
+      c.header("Set-Cookie", buildClearSessionCookie(c.req.raw, c.env));
+    }
+    return c.json({ ok: true });
+  });
+
+  router.post(
+    "/sessions/revoke-others",
+    enforceManifestPolicy("POST /api/auth/sessions/revoke-others"),
+    async (c) => {
+      const principal = c.get("principal")!;
+      const db = primaryDb(c.env.DB);
+      const nowIso = new Date().toISOString();
+
+      const res = await db
+        .prepare(
+          "UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND id != ?3 AND revoked_at IS NULL"
+        )
+        .bind(nowIso, principal.userId, principal.sessionId)
+        .run();
+
+      const revokedCount = res.meta?.changes ?? 0;
+      await appendAuditLog(c.env, {
+        actorId: principal.userId,
+        actorRole: principal.role,
+        action: "auth.other_sessions_revoked",
+        targetType: "user",
+        targetId: principal.userId,
+        metadata: { revokedCount },
+      });
+
+      return c.json({ ok: true, revokedCount });
+    }
+  );
+
+  // ─────────────────────── Commit 7: Dual-Confirmed Email Changes (#token=) ───────────────────────
+
+  const emailChangeReqSchema = z.object({
+    newEmail: z.string().trim().email().max(254),
+  });
+  const emailChangeConfirmSchema = z.object({
+    token: z.string().min(16).max(256),
+  });
+
+  // Requires fresh step-up; sends TWO separate #token= links to BOTH old email AND new email!
+  router.post(
+    "/email-change/request",
+    enforceManifestPolicy("POST /api/auth/email-change/request"),
+    async (c) => {
+      const principal = c.get("principal")!;
+      const parsed = emailChangeReqSchema.safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) {
+        return c.json({ error: "Valid newEmail address is required" }, 400);
+      }
+
+      const newEmail = parsed.data.newEmail.toLowerCase();
+      const oldEmail = principal.email.toLowerCase();
+      if (newEmail === oldEmail) {
+        return c.json({ error: "New email must differ from your current email" }, 400);
+      }
+
+      const db = primaryDb(c.env.DB);
+      const [userConflict, contactConflict] = await Promise.all([
+        db
+          .prepare("SELECT id FROM users WHERE LOWER(email) = ?1")
+          .bind(newEmail)
+          .first<{ id: string }>(),
+        db
+          .prepare("SELECT id FROM contacts WHERE LOWER(email) = ?1 AND (user_id IS NULL OR user_id != ?2)")
+          .bind(newEmail, principal.userId)
+          .first<{ id: string }>(),
+      ]);
+      if (userConflict || contactConflict) {
+        return c.json({ error: "That email address is already in use" }, 409);
+      }
+
+      const firm = await db
+        .prepare(
+          "SELECT firm_name, canonical_domain, sender_email, sender_name FROM firm_settings WHERE id = 'default'"
+        )
+        .first<{
+          firm_name: string | null;
+          canonical_domain: string | null;
+          sender_email: string | null;
+          sender_name: string | null;
+        }>();
+      if (!firm?.canonical_domain || !firm.sender_email) {
+        return c.json({ error: "Firm email sending is not configured" }, 503);
+      }
+
+      const reqId = crypto.randomUUID();
+      const oldRawToken = generateOpaqueToken();
+      const newRawToken = generateOpaqueToken();
+      const [oldTokenHash, newTokenHash] = await Promise.all([
+        sha256Hex(`email_change:old:${oldRawToken}`),
+        sha256Hex(`email_change:new:${newRawToken}`),
+      ]);
+      const nowIso = new Date().toISOString();
+      const expiresIso = new Date(Date.now() + 60 * 60 * 1000).toISOString(); // 60 minutes
+
+      await db.batch([
+        db
+          .prepare("DELETE FROM email_change_requests WHERE user_id = ?1 AND completed_at IS NULL")
+          .bind(principal.userId),
+        db
+          .prepare(
+            `INSERT INTO email_change_requests (
+               id, user_id, old_email, new_email, old_token_hash, new_token_hash, expires_at, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)`
+          )
+          .bind(reqId, principal.userId, oldEmail, newEmail, oldTokenHash, newTokenHash, expiresIso, nowIso),
+      ]);
+
+      const firmName = firm.firm_name ?? "CREInvestor";
+      const oldConfirmUrl = `https://${firm.canonical_domain}/confirm-email-change#token=${encodeURIComponent(
+        oldRawToken
+      )}`;
+      const newConfirmUrl = `https://${firm.canonical_domain}/confirm-email-change#token=${encodeURIComponent(
+        newRawToken
+      )}`;
+
+      await Promise.all([
+        sendDirectTransactionalEmail(c.env, {
+          fromEmail: firm.sender_email,
+          fromName: firm.sender_name ?? firmName,
+          toEmail: oldEmail,
+          subject: `${firmName}: Confirm email address change (current email)`,
+          text: `A request was made to change your ${firmName} email address from ${oldEmail} to ${newEmail}.\n\nBoth your current email AND your new email must confirm this change.\nConfirm from your current email (valid 60 min):\n${oldConfirmUrl}`,
+          html: `<p>A request was made to change your <strong>${escapeHtmlText(firmName)}</strong> email address to <strong>${escapeHtmlText(newEmail)}</strong>.</p><p>Both your current email and new email must confirm.</p><p><a href="${escapeHtmlText(oldConfirmUrl)}">Confirm from current email</a></p>`,
+        }),
+        sendDirectTransactionalEmail(c.env, {
+          fromEmail: firm.sender_email,
+          fromName: firm.sender_name ?? firmName,
+          toEmail: newEmail,
+          subject: `${firmName}: Confirm email address change (new email)`,
+          text: `Confirm your new ${firmName} email address (${newEmail}). Both your current and new email addresses must confirm before the change takes effect.\n\nConfirm new email (valid 60 min):\n${newConfirmUrl}`,
+          html: `<p>Confirm your new <strong>${escapeHtmlText(firmName)}</strong> email address.</p><p><a href="${escapeHtmlText(newConfirmUrl)}">Confirm new email address</a></p>`,
+        }),
+      ]);
+
+      await appendAuditLog(c.env, {
+        actorId: principal.userId,
+        actorRole: principal.role,
+        action: "auth.email_change_requested",
+        targetType: "user",
+        targetId: principal.userId,
+        metadata: { requestId: reqId },
+      });
+
+      return c.json({
+        ok: true,
+        requestId: reqId,
+        message: "Confirmation links sent to both your current and new email addresses.",
+      });
+    }
+  );
+
+  // Confirm either side of a dual-confirmed email change; applies atomically ONLY when BOTH sides confirm!
+  router.post(
+    "/email-change/confirm",
+    enforceManifestPolicy("POST /api/auth/email-change/confirm"),
+    async (c) => {
+      const parsed = emailChangeConfirmSchema.safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) {
+        return c.json({ error: "Invalid email change confirmation token" }, 400);
+      }
+
+      const db = primaryDb(c.env.DB);
+      const nowIso = new Date().toISOString();
+      const [oldHash, newHash] = await Promise.all([
+        sha256Hex(`email_change:old:${parsed.data.token}`),
+        sha256Hex(`email_change:new:${parsed.data.token}`),
+      ]);
+
+      const reqRow = await db
+        .prepare(
+          `SELECT id, user_id, old_email, new_email, old_token_hash, new_token_hash,
+                  old_confirmed_at, new_confirmed_at, completed_at, expires_at
+           FROM email_change_requests
+           WHERE (old_token_hash = ?1 OR new_token_hash = ?2)
+             AND completed_at IS NULL AND expires_at > ?3`
+        )
+        .bind(oldHash, newHash, nowIso)
+        .first<{
+          id: string;
+          user_id: string;
+          old_email: string;
+          new_email: string;
+          old_token_hash: string;
+          new_token_hash: string;
+          old_confirmed_at: string | null;
+          new_confirmed_at: string | null;
+          completed_at: string | null;
+          expires_at: string;
+        }>();
+
+      if (!reqRow) {
+        return c.json({ error: "Email change confirmation link is invalid or expired" }, 404);
+      }
+
+      const isOldSide = reqRow.old_token_hash === oldHash;
+      if (isOldSide && !reqRow.old_confirmed_at) {
+        await db
+          .prepare("UPDATE email_change_requests SET old_confirmed_at = ?1 WHERE id = ?2 AND old_confirmed_at IS NULL")
+          .bind(nowIso, reqRow.id)
+          .run();
+      } else if (!isOldSide && !reqRow.new_confirmed_at) {
+        await db
+          .prepare("UPDATE email_change_requests SET new_confirmed_at = ?1 WHERE id = ?2 AND new_confirmed_at IS NULL")
+          .bind(nowIso, reqRow.id)
+          .run();
+      }
+
+      const refreshed = await db
+        .prepare(
+          `SELECT id, user_id, old_email, new_email, old_confirmed_at, new_confirmed_at, completed_at
+           FROM email_change_requests WHERE id = ?1`
+        )
+        .bind(reqRow.id)
+        .first<{
+          id: string;
+          user_id: string;
+          old_email: string;
+          new_email: string;
+          old_confirmed_at: string | null;
+          new_confirmed_at: string | null;
+          completed_at: string | null;
+        }>();
+
+      if (!refreshed || refreshed.completed_at !== null) {
+        return c.json({ ok: true, completed: true });
+      }
+
+      if (!refreshed.old_confirmed_at || !refreshed.new_confirmed_at) {
+        return c.json({
+          ok: true,
+          completed: false,
+          confirmedSide: isOldSide ? "old_email" : "new_email",
+          remainingSide: isOldSide ? "new_email" : "old_email",
+        });
+      }
+
+      // BOTH sides confirmed -> atomically complete email change ONLY if users.email still equals old_email (M3)!
+      // Downstream contacts/invites/sessions updates strictly require users.email = new_email so a stale request
+      // after an admin-assisted change can NEVER rewrite contacts.email or revoke sessions!
+      const userRoleRow = await db
+        .prepare("SELECT role FROM users WHERE id = ?1")
+        .bind(refreshed.user_id)
+        .first<{ role: string }>();
+
+      try {
+        const batchRes = await db.batch([
+          db
+            .prepare(
+              `UPDATE email_change_requests
+               SET completed_at = ?1
+               WHERE id = ?2 AND completed_at IS NULL AND old_confirmed_at IS NOT NULL AND new_confirmed_at IS NOT NULL
+                 AND EXISTS (SELECT 1 FROM users WHERE id = ?3 AND LOWER(email) = LOWER(?4))`
+            )
+            .bind(nowIso, refreshed.id, refreshed.user_id, refreshed.old_email),
+          db
+            .prepare(
+              `UPDATE users
+               SET email = ?1, email_verified_at = ?2, updated_at = ?2
+               WHERE id = ?3 AND LOWER(email) = LOWER(?4)
+                 AND EXISTS (SELECT 1 FROM email_change_requests WHERE id = ?5 AND completed_at = ?2)`
+            )
+            .bind(refreshed.new_email, nowIso, refreshed.user_id, refreshed.old_email, refreshed.id),
+          db
+            .prepare(
+              `UPDATE contacts
+               SET email = ?1, updated_at = ?2
+               WHERE user_id = ?3
+                 AND EXISTS (SELECT 1 FROM email_change_requests WHERE id = ?4 AND completed_at = ?2)
+                 AND EXISTS (SELECT 1 FROM users WHERE id = ?3 AND LOWER(email) = LOWER(?1))`
+            )
+            .bind(refreshed.new_email, nowIso, refreshed.user_id, refreshed.id),
+          db
+            .prepare(
+              `UPDATE investor_invites
+               SET revoked_at = ?1
+               WHERE contact_id IN (SELECT id FROM contacts WHERE user_id = ?2)
+                 AND accepted_at IS NULL AND revoked_at IS NULL
+                 AND EXISTS (SELECT 1 FROM email_change_requests WHERE id = ?3 AND completed_at = ?1)
+                 AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND LOWER(email) = LOWER(?4))`
+            )
+            .bind(nowIso, refreshed.user_id, refreshed.id, refreshed.new_email),
+          db
+            .prepare(
+              `UPDATE sessions
+               SET revoked_at = ?1
+               WHERE user_id = ?2 AND revoked_at IS NULL
+                 AND EXISTS (SELECT 1 FROM email_change_requests WHERE id = ?3 AND completed_at = ?1)
+                 AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND LOWER(email) = LOWER(?4))`
+            )
+            .bind(nowIso, refreshed.user_id, refreshed.id, refreshed.new_email),
+        ]);
+        if ((batchRes[0]?.meta?.changes ?? 0) !== 1 || (batchRes[1]?.meta?.changes ?? 0) !== 1) {
+          return c.json(
+            { error: "Email address was already changed; this confirmation link is no longer valid" },
+            409
+          );
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes("UNIQUE constraint failed")) {
+          return c.json({ error: "New email address is already in use by another account" }, 409);
+        }
+        throw err;
+      }
+
+      await appendAuditLog(c.env, {
+        actorId: refreshed.user_id,
+        actorRole: userRoleRow?.role ?? "investor",
+        action: "auth.email_changed_dual_confirmed",
+        targetType: "user",
+        targetId: refreshed.user_id,
+        metadata: { requestId: refreshed.id },
+      }).catch(() => {});
+
+      return c.json({
+        ok: true,
+        completed: true,
+        message: "Email address updated. Please sign in again with your new email address.",
+      });
+    }
+  );
 
   return router;
 }

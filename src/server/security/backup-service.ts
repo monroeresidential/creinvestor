@@ -39,6 +39,9 @@ export const BACKUP_EXPORT_TABLES = [
   "investor_invites",
   "tax_expectations",
   "tax_document_requests",
+  "bank_accounts",
+  "passkeys",
+  "user_admin_recoveries",
   "audit_logs",
 ] as const;
 
@@ -228,7 +231,14 @@ export async function runOffsiteD1Backup(
       completedAt,
       consistencyNote:
         "Off-site compliance JSONL export via paged SELECTs. For consistent point-in-time transactional restore, use Cloudflare D1 Time Travel.",
-      excludedTables: ["sessions", "auth_tokens", "email_unsubscribe_tokens", "backup_runs"],
+      excludedTables: [
+        "sessions",
+        "auth_tokens",
+        "email_unsubscribe_tokens",
+        "webauthn_challenges",
+        "email_change_requests",
+        "backup_runs",
+      ],
       tableCount: tablesManifest.length,
       totalRows,
       totalBytes,

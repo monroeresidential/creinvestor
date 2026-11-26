@@ -5,6 +5,11 @@ import { primaryDb } from "@server/db/primary";
 import type { Env } from "@server/env";
 import { appendAuditLog } from "@server/security/audit-client";
 import {
+  DEFAULT_BANK_COOLING_OFF_HOURS,
+  evaluatePayoutAddressEligibility,
+  sendPayoutAddressChangeFraudAlerts,
+} from "@server/security/bank-controls";
+import {
   formatCentsDecimal,
   parseCsvText,
   parseDollarsToCents,
@@ -884,11 +889,16 @@ export function createCrmRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
                tax_id_type, tax_id_last4,
                CASE WHEN tax_id_enc IS NOT NULL THEN 1 ELSE 0 END AS has_tax_id,
                address_line1, address_line2, city, state, postal_code, country,
-               distribution_preference, is_active, created_at, updated_at
+               distribution_preference, payout_address_cooling_off_until,
+               is_active, created_at, updated_at
              FROM investor_profiles WHERE contact_id = ?1 ORDER BY created_at ASC`
           )
           .bind(id)
-          .all(),
+          .all<{
+            id: string;
+            payout_address_cooling_off_until: string | null;
+            [key: string]: unknown;
+          }>(),
         db
           .prepare(
             `SELECT
@@ -958,7 +968,14 @@ export function createCrmRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
     return c.json({
       contact,
       aumCents,
-      profiles: profilesRes.results,
+      profiles: profilesRes.results.map((p) => {
+        const addrElig = evaluatePayoutAddressEligibility(p.payout_address_cooling_off_until, nowMs);
+        return {
+          ...p,
+          check_payout_eligible: addrElig.eligible,
+          check_payout_hold_reason: addrElig.holdReason,
+        };
+      }),
       profileShares: sharesRes.results,
       accreditations: accRes.results.map((a) => ({
         ...a,
@@ -1243,14 +1260,26 @@ export function createCrmRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
            p.id, p.contact_id, p.profile_name, p.entity_type, p.legal_name,
            p.tax_id_type, p.tax_id_last4,
            CASE WHEN p.tax_id_enc IS NOT NULL THEN 1 ELSE 0 END AS has_tax_id,
-           p.distribution_preference, p.is_active,
+           p.distribution_preference, p.payout_address_cooling_off_until, p.is_active,
            ct.full_name AS contact_name, ct.email AS contact_email
          FROM investor_profiles p
          INNER JOIN contacts ct ON ct.id = p.contact_id
          ORDER BY p.profile_name ASC LIMIT 500`
       )
-      .all();
-    return c.json({ profiles: results });
+      .all<{
+        payout_address_cooling_off_until: string | null;
+        [key: string]: unknown;
+      }>();
+    return c.json({
+      profiles: results.map((row) => {
+        const addrElig = evaluatePayoutAddressEligibility(row.payout_address_cooling_off_until);
+        return {
+          ...row,
+          check_payout_eligible: addrElig.eligible,
+          check_payout_hold_reason: addrElig.holdReason,
+        };
+      }),
+    });
   });
 
   router.post(
@@ -1354,15 +1383,26 @@ export function createCrmRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
     }
 
     const db = primaryDb(c.env.DB);
-    const existing = await db
-      .prepare("SELECT id FROM investor_profiles WHERE id = ?1")
-      .bind(profileId)
-      .first<{ id: string }>();
+    const [existing, firm] = await Promise.all([
+      db
+        .prepare(
+          `SELECT p.id, p.profile_name, c.email AS contact_email
+           FROM investor_profiles p
+           INNER JOIN contacts c ON c.id = p.contact_id
+           WHERE p.id = ?1`
+        )
+        .bind(profileId)
+        .first<{ id: string; profile_name: string; contact_email: string | null }>(),
+      db
+        .prepare("SELECT bank_cooling_off_hours FROM firm_settings WHERE id = 'default'")
+        .first<{ bank_cooling_off_hours: number | null }>(),
+    ]);
     if (!existing) {
       return c.json({ error: "Investor profile not found" }, 404);
     }
 
-    const nowIso = new Date().toISOString();
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
     const sets: string[] = ["updated_at = ?1"];
     const binds: unknown[] = [nowIso];
     const addSet = (col: string, val: unknown) => {
@@ -1370,19 +1410,46 @@ export function createCrmRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
       sets.push(`${col} = ?${binds.length}`);
     };
 
+    const payoutRoutingFields: string[] = [];
     if (parsed.data.profileName !== undefined) addSet("profile_name", parsed.data.profileName);
     if (parsed.data.entityType !== undefined) addSet("entity_type", parsed.data.entityType);
     if (parsed.data.legalName !== undefined) addSet("legal_name", parsed.data.legalName);
-    if (parsed.data.addressLine1 !== undefined) addSet("address_line1", parsed.data.addressLine1);
-    if (parsed.data.addressLine2 !== undefined) addSet("address_line2", parsed.data.addressLine2);
-    if (parsed.data.city !== undefined) addSet("city", parsed.data.city);
-    if (parsed.data.state !== undefined) addSet("state", parsed.data.state);
-    if (parsed.data.postalCode !== undefined) addSet("postal_code", parsed.data.postalCode);
-    if (parsed.data.country !== undefined) addSet("country", parsed.data.country.toUpperCase());
+    if (parsed.data.addressLine1 !== undefined) {
+      addSet("address_line1", parsed.data.addressLine1);
+      payoutRoutingFields.push("addressLine1");
+    }
+    if (parsed.data.addressLine2 !== undefined) {
+      addSet("address_line2", parsed.data.addressLine2);
+      payoutRoutingFields.push("addressLine2");
+    }
+    if (parsed.data.city !== undefined) {
+      addSet("city", parsed.data.city);
+      payoutRoutingFields.push("city");
+    }
+    if (parsed.data.state !== undefined) {
+      addSet("state", parsed.data.state);
+      payoutRoutingFields.push("state");
+    }
+    if (parsed.data.postalCode !== undefined) {
+      addSet("postal_code", parsed.data.postalCode);
+      payoutRoutingFields.push("postalCode");
+    }
+    if (parsed.data.country !== undefined) {
+      addSet("country", parsed.data.country.toUpperCase());
+      payoutRoutingFields.push("country");
+    }
     if (parsed.data.distributionPreference !== undefined) {
       addSet("distribution_preference", parsed.data.distributionPreference);
+      payoutRoutingFields.push("distributionPreference");
     }
     if (parsed.data.isActive !== undefined) addSet("is_active", parsed.data.isActive ? 1 : 0);
+
+    let payoutCoolingOffUntil: string | null = null;
+    if (payoutRoutingFields.length > 0) {
+      const coolingHours = Math.max(24, firm?.bank_cooling_off_hours ?? DEFAULT_BANK_COOLING_OFF_HOURS);
+      payoutCoolingOffUntil = new Date(nowMs + coolingHours * 3600 * 1000).toISOString();
+      addSet("payout_address_cooling_off_until", payoutCoolingOffUntil);
+    }
 
     await appendAuditLog(c.env, {
       actorId: principal.userId,
@@ -1390,7 +1457,10 @@ export function createCrmRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
       action: "crm.profile_updated",
       targetType: "investor_profile",
       targetId: profileId,
-      metadata: { fields: Object.keys(parsed.data) },
+      metadata: {
+        fields: Object.keys(parsed.data),
+        ...(payoutCoolingOffUntil ? { payoutCoolingOffUntil } : {}),
+      },
     });
 
     binds.push(profileId);
@@ -1399,7 +1469,18 @@ export function createCrmRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
       .bind(...binds)
       .run();
 
-    return c.json({ ok: true });
+    // M7: Whenever CRM staff updates mailing address or distribution preference, send immediate fraud alerts to BOTH investor & all active sponsor_admins!
+    if (payoutCoolingOffUntil) {
+      await sendPayoutAddressChangeFraudAlerts(c.env, db, {
+        profileName: parsed.data.profileName ?? existing.profile_name,
+        investorEmail: existing.contact_email,
+        actorEmail: principal.email,
+        coolingOffUntil: payoutCoolingOffUntil,
+        changedFields: payoutRoutingFields,
+      });
+    }
+
+    return c.json({ ok: true, payoutCoolingOffUntil });
   });
 
   // Dedicated step-up sponsor_admin-only endpoint for setting or clearing encrypted TINs (M1).

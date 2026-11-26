@@ -29,7 +29,8 @@ import {
   getAuditSequencerState,
   triggerAuditAnchor,
 } from "@server/security/audit-client";
-import { sanitizeEmailHeaderText } from "@server/security/direct-email";
+import { sanitizeEmailHeaderText, sendDirectTransactionalEmail } from "@server/security/direct-email";
+import { MAX_BANK_COOLING_OFF_HOURS, MIN_BANK_COOLING_OFF_HOURS } from "@server/security/bank-controls";
 import { normalizeCanonicalDomain } from "@server/security/host-csrf";
 import {
   findReferencedEncryptedVersions,
@@ -50,6 +51,13 @@ const updateSettingsSchema = z.object({
   senderName: z.string().trim().min(1).max(120).nullable().optional(),
   securityContactEmail: z.string().email().max(254).nullable().optional(),
   emailPreviewOffConfirmed: z.boolean().optional(),
+  bankCoolingOffHours: z
+    .number()
+    .int()
+    .min(MIN_BANK_COOLING_OFF_HOURS)
+    .max(MAX_BANK_COOLING_OFF_HOURS)
+    .optional(),
+  inboundReplyDomain: z.string().trim().min(3).max(253).nullable().optional(),
   turnstileSiteKey: z.string().trim().min(1).max(200).nullable().optional(),
   turnstileSecretKey: z.string().trim().min(1).max(200).nullable().optional(),
   /** Fresh Turnstile token obtained from a preview widget using the NEW turnstileSiteKey (action: "settings_verify") — M4 */
@@ -295,6 +303,82 @@ async function casReencryptDocumentDekAndMac(
   throw new Error(`CAS conflict while re-wrapping document DEK/MAC for ${docId}`);
 }
 
+async function casReencryptBankAccount(
+  db: D1DatabaseSession | D1Database,
+  ring: KeyRing,
+  bankId: string
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const row = await db
+      .prepare(
+        "SELECT routing_number_enc, account_number_enc, bank_key_version FROM bank_accounts WHERE id = ?1"
+      )
+      .bind(bankId)
+      .first<{ routing_number_enc: string; account_number_enc: string; bank_key_version: number }>();
+    if (!row) return false;
+
+    const rKv = parseFieldKeyVersion(row.routing_number_enc);
+    const aKv = parseFieldKeyVersion(row.account_number_enc);
+    if (rKv === ring.activeVersion && aKv === ring.activeVersion) {
+      if (row.bank_key_version !== ring.activeVersion) {
+        await db
+          .prepare(
+            "UPDATE bank_accounts SET bank_key_version = ?1, updated_at = ?2 WHERE id = ?3 AND routing_number_enc = ?4 AND account_number_enc = ?5"
+          )
+          .bind(
+            ring.activeVersion,
+            new Date().toISOString(),
+            bankId,
+            row.routing_number_enc,
+            row.account_number_enc
+          )
+          .run();
+      }
+      return false;
+    }
+
+    const [nextRouting, nextAccount] = await Promise.all([
+      rKv === ring.activeVersion
+        ? Promise.resolve(row.routing_number_enc)
+        : reencryptField(ring, {
+            table: "bank_accounts",
+            column: "routing_number",
+            rowId: bankId,
+            ciphertext: row.routing_number_enc,
+          }),
+      aKv === ring.activeVersion
+        ? Promise.resolve(row.account_number_enc)
+        : reencryptField(ring, {
+            table: "bank_accounts",
+            column: "account_number",
+            rowId: bankId,
+            ciphertext: row.account_number_enc,
+          }),
+    ]);
+
+    const res = await db
+      .prepare(
+        `UPDATE bank_accounts
+         SET routing_number_enc = ?1, account_number_enc = ?2, bank_key_version = ?3, updated_at = ?4
+         WHERE id = ?5 AND routing_number_enc = ?6 AND account_number_enc = ?7`
+      )
+      .bind(
+        nextRouting,
+        nextAccount,
+        ring.activeVersion,
+        new Date().toISOString(),
+        bankId,
+        row.routing_number_enc,
+        row.account_number_enc
+      )
+      .run();
+    if ((res.meta?.changes ?? 0) === 1) {
+      return true;
+    }
+  }
+  throw new Error(`CAS conflict while re-encrypting bank account ${bankId}`);
+}
+
 /**
  * Bounded per-invocation CAS re-encryption pass (M5):
  * Processes at most `REENCRYPT_BATCH_LIMIT` rows per HTTP call so large firms never hit D1's
@@ -373,6 +457,24 @@ async function runIdempotentReencryptPass(
         // One corrupted document must not block rotating all remaining healthy records;
         // remainingOldVersions stays non-empty so finalize remains blocked until resolved.
         integrityErrors.push(err instanceof Error ? err.message : `Failed doc ${d.id}`);
+      }
+      budget -= 1;
+      if (budget <= 0) break;
+    }
+  }
+
+  if (budget > 0) {
+    const { results: bankRows } = await db
+      .prepare(
+        `SELECT id FROM bank_accounts
+         WHERE bank_key_version != ?1
+         LIMIT ?2`
+      )
+      .bind(ring.activeVersion, budget)
+      .all<{ id: string }>();
+    for (const b of bankRows) {
+      if (await casReencryptBankAccount(db, ring, b.id)) {
+        reencryptedCount += 1;
       }
       budget -= 1;
       if (budget <= 0) break;
@@ -767,6 +869,36 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
         }
       }
 
+      // Validate inboundReplyDomain if updated (must be a valid hostname distinct from outbound sender domain to avoid MX conflict 2008).
+      let normalizedInboundDomain: string | null | undefined;
+      if (parsed.data.inboundReplyDomain !== undefined) {
+        if (parsed.data.inboundReplyDomain === null) {
+          normalizedInboundDomain = null;
+        } else {
+          const normInbound = normalizeCanonicalDomain(parsed.data.inboundReplyDomain, {
+            allowLocalhost: false,
+          });
+          if (!normInbound) {
+            return c.json({ error: "Invalid inboundReplyDomain hostname" }, 400);
+          }
+          const currentFirm = await primaryDb(c.env.DB)
+            .prepare("SELECT sender_email FROM firm_settings WHERE id = 'default'")
+            .first<{ sender_email: string | null }>();
+          const effectiveSender = parsed.data.senderEmail ?? currentFirm?.sender_email ?? null;
+          const senderDomain = effectiveSender?.split("@")[1]?.toLowerCase() ?? null;
+          if (senderDomain && normInbound === senderDomain) {
+            return c.json(
+              {
+                error:
+                  "inboundReplyDomain must be a separate subdomain from your outbound sender_email domain (e.g. reply.yourdomain.com) to avoid Cloudflare MX conflicts",
+              },
+              400
+            );
+          }
+          normalizedInboundDomain = normInbound;
+        }
+      }
+
       const updatedFields: string[] = [];
       if (parsed.data.firmName !== undefined) updatedFields.push("firmName");
       if (normalizedDomain !== undefined) updatedFields.push("canonicalDomain");
@@ -776,6 +908,8 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
       if (parsed.data.emailPreviewOffConfirmed !== undefined) {
         updatedFields.push("emailPreviewOffConfirmed");
       }
+      if (parsed.data.bankCoolingOffHours !== undefined) updatedFields.push("bankCoolingOffHours");
+      if (normalizedInboundDomain !== undefined) updatedFields.push("inboundReplyDomain");
       if (hasSiteKey) updatedFields.push("turnstile");
 
       // Record audit entry BEFORE mutating D1 so failed audit aborts cleanly (M8).
@@ -848,6 +982,24 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
               "UPDATE firm_settings SET email_preview_off_confirmed = ?1, updated_at = ?2 WHERE id = 'default'"
             )
             .bind(parsed.data.emailPreviewOffConfirmed ? 1 : 0, nowIso)
+        );
+      }
+      if (parsed.data.bankCoolingOffHours !== undefined) {
+        statements.push(
+          db
+            .prepare(
+              "UPDATE firm_settings SET bank_cooling_off_hours = ?1, updated_at = ?2 WHERE id = 'default'"
+            )
+            .bind(parsed.data.bankCoolingOffHours, nowIso)
+        );
+      }
+      if (normalizedInboundDomain !== undefined) {
+        statements.push(
+          db
+            .prepare(
+              "UPDATE firm_settings SET inbound_reply_domain = ?1, updated_at = ?2 WHERE id = 'default'"
+            )
+            .bind(normalizedInboundDomain, nowIso)
         );
       }
       if (hasSiteKey && hasSecretKey) {
@@ -1315,6 +1467,235 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
           500
         );
       }
+    }
+  );
+
+  // Audited sponsor-assisted email change for locked-out investors (Plan v5 §3E & Commit 7)
+  const adminEmailChangeSchema = z.object({
+    newEmail: z.string().trim().email().max(254),
+    reason: z.string().trim().min(5).max(500),
+  });
+
+  router.post(
+    "/users/:id/email-change",
+    enforceManifestPolicy("POST /api/admin/security/users/:id/email-change"),
+    async (c) => {
+      const principal = c.get("principal")!;
+      const targetUserId = c.req.param("id");
+      const parsed = adminEmailChangeSchema.safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) {
+        return c.json({ error: "Valid newEmail and audit reason (5..500 chars) are required" }, 400);
+      }
+
+      const db = primaryDb(c.env.DB);
+      const target = await db
+        .prepare("SELECT id, email, full_name, role FROM users WHERE id = ?1")
+        .bind(targetUserId)
+        .first<{ id: string; email: string; full_name: string; role: string }>();
+      if (!target) {
+        return c.json({ error: "User not found" }, 404);
+      }
+
+      // M4: Sponsor-assisted email change is strictly scoped to locked-out investors (never self or other sponsors/admins!)
+      if (target.id === principal.userId || target.role !== "investor") {
+        return c.json(
+          {
+            error:
+              "Sponsor-assisted email changes are restricted to investor accounts; sponsor accounts must use dual-confirmed self-service email change",
+          },
+          403
+        );
+      }
+
+      const newEmail = parsed.data.newEmail.toLowerCase();
+      const oldEmail = target.email.toLowerCase();
+      if (newEmail === oldEmail) {
+        return c.json({ error: "New email matches existing email" }, 400);
+      }
+
+      const nowIso = new Date().toISOString();
+      try {
+        // M3 + Dual-Control Recovery Ledger: Atomically update email, append recovering admin to permanent
+        // `user_admin_recoveries` ledger (never overwrites prior recovering admins!), clear pending
+        // email_change_requests & unused auth_tokens, and revoke active sessions!
+        await db.batch([
+          db
+            .prepare("UPDATE users SET email = ?1, updated_at = ?2 WHERE id = ?3")
+            .bind(newEmail, nowIso, target.id),
+          db
+            .prepare(
+              `INSERT INTO user_admin_recoveries (id, user_id, recovered_by_user_id, action, created_at)
+               VALUES (?1, ?2, ?3, 'email_change', ?4)`
+            )
+            .bind(crypto.randomUUID(), target.id, principal.userId, nowIso),
+          db
+            .prepare("UPDATE contacts SET email = ?1, updated_at = ?2 WHERE user_id = ?3")
+            .bind(newEmail, nowIso, target.id),
+          db
+            .prepare("DELETE FROM email_change_requests WHERE user_id = ?1 AND completed_at IS NULL")
+            .bind(target.id),
+          db
+            .prepare("DELETE FROM auth_tokens WHERE user_id = ?1 AND used_at IS NULL")
+            .bind(target.id),
+          db
+            .prepare(
+              `UPDATE investor_invites
+               SET revoked_at = ?1
+               WHERE contact_id IN (SELECT id FROM contacts WHERE user_id = ?2)
+                 AND accepted_at IS NULL AND revoked_at IS NULL`
+            )
+            .bind(nowIso, target.id),
+          db
+            .prepare("UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL")
+            .bind(nowIso, target.id),
+        ]);
+      } catch (err) {
+        if (err instanceof Error && err.message.includes("UNIQUE constraint failed")) {
+          return c.json({ error: "That email address is already assigned to another user" }, 409);
+        }
+        throw err;
+      }
+
+      await appendAuditLog(c.env, {
+        actorId: principal.userId,
+        actorRole: principal.role,
+        action: "admin.user_email_changed",
+        targetType: "user",
+        targetId: target.id,
+        metadata: { reason: parsed.data.reason, targetRole: target.role },
+      });
+
+      const [firm, { results: admins }] = await Promise.all([
+        db
+          .prepare("SELECT firm_name, sender_email, sender_name FROM firm_settings WHERE id = 'default'")
+          .first<{ firm_name: string | null; sender_email: string | null; sender_name: string | null }>(),
+        db
+          .prepare("SELECT email FROM users WHERE role = 'sponsor_admin' AND is_active = 1")
+          .all<{ email: string }>(),
+      ]);
+      if (firm?.sender_email) {
+        const firmName = sanitizeEmailHeaderText(firm.firm_name ?? "CREInvestor");
+        const alertSubject = `${firmName}: Security alert — Account email updated by administrator`;
+        const alertText = `An administrator (${principal.email}) updated the email address on investor account ${oldEmail} -> ${newEmail} and revoked all active sessions.\n\nIf you did not authorize this change, contact your sponsor administrator immediately.`;
+        const alertHtml = `<p>An administrator (${escapeHtmlText(
+          principal.email
+        )}) updated the email address on investor account <strong>${escapeHtmlText(
+          oldEmail
+        )}</strong> &rarr; <strong>${escapeHtmlText(
+          newEmail
+        )}</strong> and signed out all active sessions.</p><p>If you did not authorize this change, contact your sponsor administrator immediately.</p>`;
+
+        const recipients = new Set<string>([oldEmail, newEmail]);
+        for (const a of admins) {
+          if (a.email) recipients.add(a.email.toLowerCase());
+        }
+        await Promise.all(
+          Array.from(recipients).map((toEmail) =>
+            sendDirectTransactionalEmail(c.env, {
+              fromEmail: firm.sender_email,
+              fromName: firm.sender_name ?? firmName,
+              toEmail,
+              subject: alertSubject,
+              text: alertText,
+              html: alertHtml,
+            }).catch(() => {})
+          )
+        );
+      }
+
+      return c.json({ ok: true, userId: target.id, newEmail });
+    }
+  );
+
+  // M6: Audited sponsor-assisted passkey recovery for locked-out investors who lost their passkey device!
+  const adminResetPasskeysSchema = z.object({
+    reason: z.string().trim().min(5).max(500),
+  });
+
+  router.post(
+    "/users/:id/reset-passkeys",
+    enforceManifestPolicy("POST /api/admin/security/users/:id/reset-passkeys"),
+    async (c) => {
+      const principal = c.get("principal")!;
+      const targetUserId = c.req.param("id");
+      const parsed = adminResetPasskeysSchema.safeParse(await c.req.json().catch(() => null));
+      if (!parsed.success) {
+        return c.json({ error: "Audit reason (5..500 chars) is required" }, 400);
+      }
+
+      const db = primaryDb(c.env.DB);
+      const target = await db
+        .prepare("SELECT id, email, role FROM users WHERE id = ?1")
+        .bind(targetUserId)
+        .first<{ id: string; email: string; role: string }>();
+      if (!target) return c.json({ error: "User not found" }, 404);
+      if (target.id === principal.userId || target.role !== "investor") {
+        return c.json(
+          { error: "Sponsor-assisted passkey reset is restricted to investor accounts" },
+          403
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      await db.batch([
+        db.prepare("DELETE FROM passkeys WHERE user_id = ?1").bind(target.id),
+        db.prepare("DELETE FROM webauthn_challenges WHERE user_id = ?1").bind(target.id),
+        db
+          .prepare("UPDATE users SET passkey_count = 0, updated_at = ?1 WHERE id = ?2")
+          .bind(nowIso, target.id),
+        db
+          .prepare(
+            `INSERT INTO user_admin_recoveries (id, user_id, recovered_by_user_id, action, created_at)
+             VALUES (?1, ?2, ?3, 'passkey_reset', ?4)`
+          )
+          .bind(crypto.randomUUID(), target.id, principal.userId, nowIso),
+        db
+          .prepare("UPDATE sessions SET revoked_at = ?1 WHERE user_id = ?2 AND revoked_at IS NULL")
+          .bind(nowIso, target.id),
+      ]);
+
+      await appendAuditLog(c.env, {
+        actorId: principal.userId,
+        actorRole: principal.role,
+        action: "admin.user_passkeys_reset",
+        targetType: "user",
+        targetId: target.id,
+        metadata: { reason: parsed.data.reason },
+      });
+
+      const [firm, { results: admins }] = await Promise.all([
+        db
+          .prepare("SELECT firm_name, sender_email, sender_name FROM firm_settings WHERE id = 'default'")
+          .first<{ firm_name: string | null; sender_email: string | null; sender_name: string | null }>(),
+        db
+          .prepare("SELECT email FROM users WHERE role = 'sponsor_admin' AND is_active = 1")
+          .all<{ email: string }>(),
+      ]);
+      if (firm?.sender_email) {
+        const firmName = sanitizeEmailHeaderText(firm.firm_name ?? "CREInvestor");
+        const recipients = new Set<string>([target.email.toLowerCase()]);
+        for (const a of admins) {
+          if (a.email) recipients.add(a.email.toLowerCase());
+        }
+        await Promise.all(
+          Array.from(recipients).map((toEmail) =>
+            sendDirectTransactionalEmail(c.env, {
+              fromEmail: firm.sender_email,
+              fromName: firm.sender_name ?? firmName,
+              toEmail,
+              subject: `${firmName}: Security alert — Passkeys reset by administrator`,
+              text: `An administrator (${principal.email}) removed registered passkeys on investor account ${target.email} and revoked active sessions so they can re-enroll a new device.\n\nIf you did not authorize this recovery, contact your administrator immediately.`,
+              html: `<p>An administrator (${escapeHtmlText(
+                principal.email
+              )}) removed registered passkeys on investor account <strong>${escapeHtmlText(
+                target.email
+              )}</strong> and revoked active sessions.</p><p>If you did not authorize this recovery, contact your administrator immediately.</p>`,
+            }).catch(() => {})
+          )
+        );
+      }
+
+      return c.json({ ok: true, userId: target.id });
     }
   );
 

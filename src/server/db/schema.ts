@@ -22,6 +22,8 @@ export const firmSettings = sqliteTable("firm_settings", {
   emailPreviewOffConfirmed: integer("email_preview_off_confirmed").notNull().default(0),
   emailSenderDegradedAt: text("email_sender_degraded_at"),
   emailSenderDegradedReason: text("email_sender_degraded_reason"),
+  bankCoolingOffHours: integer("bank_cooling_off_hours").notNull().default(72),
+  inboundReplyDomain: text("inbound_reply_domain"),
   brandingPrimaryColor: text("branding_primary_color").notNull().default("#10b981"),
   setupStep: integer("setup_step").notNull().default(0),
   setupRecoveryConfirmedAt: text("setup_recovery_confirmed_at"),
@@ -171,6 +173,7 @@ export const investorProfiles = sqliteTable("investor_profiles", {
   postalCode: text("postal_code"),
   country: text("country").notNull().default("US"),
   distributionPreference: text("distribution_preference").notNull().default("ach"),
+  payoutAddressCoolingOffUntil: text("payout_address_cooling_off_until"),
   isActive: integer("is_active").notNull().default(1),
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
@@ -529,4 +532,86 @@ export const backupRuns = sqliteTable("backup_runs", {
   errorMessage: text("error_message"),
   startedAt: text("started_at").notNull(),
   completedAt: text("completed_at"),
+});
+
+export const bankAccounts = sqliteTable("bank_accounts", {
+  id: text("id").primaryKey(),
+  profileId: text("profile_id")
+    .notNull()
+    .references(() => investorProfiles.id, { onDelete: "cascade" }),
+  bankName: text("bank_name").notNull(),
+  accountHolderName: text("account_holder_name").notNull(),
+  accountType: text("account_type").notNull(),
+  routingNumberEnc: text("routing_number_enc").notNull(),
+  accountNumberEnc: text("account_number_enc").notNull(),
+  bankKeyVersion: integer("bank_key_version").notNull(),
+  routingLast4: text("routing_last4").notNull(),
+  accountLast4: text("account_last4").notNull(),
+  status: text("status").notNull().default("active"),
+  enteredByUserId: text("entered_by_user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "restrict" }),
+  enteredByRole: text("entered_by_role").notNull(),
+  sponsorDelegateUserId: text("sponsor_delegate_user_id").references(() => users.id, {
+    onDelete: "set null",
+  }),
+  verifiedByUserId: text("verified_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  verifiedAt: text("verified_at"),
+  coolingOffUntil: text("cooling_off_until").notNull(),
+  version: integer("version").notNull().default(1),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const passkeys = sqliteTable("passkeys", {
+  id: text("id").primaryKey(),
+  userId: text("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  credentialId: text("credential_id").notNull().unique(),
+  publicKeySpkiB64: text("public_key_spki_b64").notNull(),
+  algorithm: integer("algorithm").notNull(),
+  signCount: integer("sign_count").notNull().default(0),
+  nickname: text("nickname").notNull(),
+  transportsJson: text("transports_json"),
+  lastUsedAt: text("last_used_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const webauthnChallenges = sqliteTable("webauthn_challenges", {
+  id: text("id").primaryKey(),
+  userId: text("user_id").references(() => users.id, { onDelete: "cascade" }),
+  purpose: text("purpose").notNull(),
+  challenge: text("challenge").notNull().unique(),
+  expiresAt: text("expires_at").notNull(),
+  consumedAt: text("consumed_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const emailChangeRequests = sqliteTable("email_change_requests", {
+  id: text("id").primaryKey(),
+  userId: text("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  oldEmail: text("old_email").notNull(),
+  newEmail: text("new_email").notNull(),
+  oldTokenHash: text("old_token_hash").notNull().unique(),
+  newTokenHash: text("new_token_hash").notNull().unique(),
+  oldConfirmedAt: text("old_confirmed_at"),
+  newConfirmedAt: text("new_confirmed_at"),
+  completedAt: text("completed_at"),
+  expiresAt: text("expires_at").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const userAdminRecoveries = sqliteTable("user_admin_recoveries", {
+  id: text("id").primaryKey(),
+  userId: text("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  recoveredByUserId: text("recovered_by_user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "restrict" }),
+  action: text("action").notNull(),
+  createdAt: text("created_at").notNull(),
 });
