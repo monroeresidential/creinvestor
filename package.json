@@ -1,0 +1,59 @@
+{
+  "name": "creinvestor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Open-source, single-tenant CRE sponsor CRM, investor updates, and encrypted K-1 portal built on Cloudflare.",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "pretest": "vite build",
+    "test": "vitest run",
+    "db:generate": "drizzle-kit generate",
+    "db:migrations:local": "wrangler d1 migrations apply DB --local",
+    "db:migrations:apply": "wrangler d1 migrations apply DB --remote",
+    "deploy": "npm run build && npm run db:migrations:apply && wrangler deploy",
+    "cf-typegen": "wrangler types"
+  },
+  "cloudflare": {
+    "bindings": {
+      "ENCRYPTION_MASTER_KEY": {
+        "description": "REQUIRED: 32-byte random base64 master encryption key. Generate with `openssl rand -base64 32` and store an offline Recovery Kit copy before deploying."
+      },
+      "SETUP_TOKEN": {
+        "description": "REQUIRED FOR INITIAL SETUP: 32-byte random base64 token gating the First-Run Setup Wizard. Generate with `openssl rand -base64 32`."
+      },
+      "TURNSTILE_SITE_KEY": {
+        "description": "Cloudflare Turnstile site key for bot protection on auth and public forms (Cloudflare Dashboard -> Turnstile)."
+      },
+      "TURNSTILE_SECRET_KEY": {
+        "description": "Cloudflare Turnstile secret key paired with TURNSTILE_SITE_KEY."
+      }
+    }
+  },
+  "dependencies": {
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4.13.22",
+    "lucide-react": "^1.81.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^1.70.2",
+    "@cloudflare/vitest-plugin": "^1.9.2",
+    "@cloudflare/workers-types": "^5.20261125.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "@vitejs/plugin-react": "^6.3.0",
+    "drizzle-kit": "^0.31.11",
+    "tailwindcss": "^4.3.5",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.0",
+    "vitest": "^5.1.2",
+    "wrangler": "^4.168.0"
+  }
+}

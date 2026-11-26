@@ -1,0 +1,17 @@
+# CREInvestor required production secrets
+# For local development, copy to .dev.vars (gitignored) and follow the Local Development section in README.md.
+#
+# Generate 32-byte random base64 secrets with:
+#   openssl rand -base64 32
+
+# REQUIRED: 32-byte random base64 master encryption key.
+# Store an offline Recovery Kit copy — losing this key makes encrypted tax documents unrecoverable.
+ENCRYPTION_MASTER_KEY=
+
+# REQUIRED FOR INITIAL SETUP: 32-byte random base64 token gating the First-Run Setup Wizard.
+# Delete this secret after completing initial setup.
+SETUP_TOKEN=
+
+# REQUIRED IN PRODUCTION: Cloudflare Turnstile site & secret keys (Cloudflare Dashboard -> Turnstile).
+TURNSTILE_SITE_KEY=
+TURNSTILE_SECRET_KEY=

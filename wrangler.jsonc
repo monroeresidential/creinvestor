@@ -1,0 +1,90 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "creinvestor",
+  "main": "src/server/index.ts",
+  "compatibility_date": "2026-11-26",
+  "compatibility_flags": ["nodejs_compat"],
+  // Disable preview URLs so non-production branches do not expose live bindings/secrets.
+  "preview_urls": false,
+  // After attaching your custom domain (e.g. creinvestor.app) and completing setup,
+  // set "workers_dev": false here and commit so deploys never re-enable workers.dev.
+  "workers_dev": true,
+  "observability": {
+    "enabled": true
+  },
+  "assets": {
+    "directory": "./dist/client",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["!/assets/*", "/*"],
+    "binding": "ASSETS"
+  },
+  // Auto-provisioned by `deploy.workers.cloudflare.com` and `wrangler deploy`.
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "creinvestor-db",
+      "migrations_dir": "drizzle"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "DOCS_BUCKET",
+      "bucket_name": "creinvestor-docs"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "APP_CACHE"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "SECURITY_LIMITER",
+        "class_name": "SecurityLimiter"
+      },
+      {
+        "name": "AUDIT_SEQUENCER",
+        "class_name": "AuditSequencer"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["SecurityLimiter", "AuditSequencer"]
+    }
+  ],
+  "queues": {
+    "producers": [
+      {
+        "binding": "EMAIL_QUEUE",
+        "queue": "creinvestor-email-queue"
+      },
+      {
+        "binding": "EMAIL_DLQ",
+        "queue": "creinvestor-email-dlq"
+      }
+    ],
+    "consumers": [
+      {
+        "queue": "creinvestor-email-queue",
+        "max_batch_size": 10,
+        "max_batch_timeout": 5,
+        "max_retries": 5,
+        "dead_letter_queue": "creinvestor-email-dlq"
+      }
+    ]
+  },
+  "send_email": [
+    {
+      "name": "EMAIL"
+    }
+  ],
+  "triggers": {
+    "crons": [
+      "0 * * * *",
+      "0 3 * * *"
+    ]
+  }
+}
