@@ -379,6 +379,49 @@ async function casReencryptBankAccount(
   throw new Error(`CAS conflict while re-encrypting bank account ${bankId}`);
 }
 
+async function casReencryptWebhookSecret(
+  db: D1DatabaseSession | D1Database,
+  ring: KeyRing,
+  webhookId: string
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const row = await db
+      .prepare("SELECT signing_secret_enc, signing_secret_key_version FROM webhooks WHERE id = ?1")
+      .bind(webhookId)
+      .first<{ signing_secret_enc: string; signing_secret_key_version: number }>();
+    if (!row) return false;
+    if (parseFieldKeyVersion(row.signing_secret_enc) === ring.activeVersion) {
+      if (row.signing_secret_key_version !== ring.activeVersion) {
+        await db
+          .prepare(
+            "UPDATE webhooks SET signing_secret_key_version = ?1, updated_at = ?2 WHERE id = ?3 AND signing_secret_enc = ?4"
+          )
+          .bind(ring.activeVersion, new Date().toISOString(), webhookId, row.signing_secret_enc)
+          .run();
+      }
+      return false;
+    }
+    const nextEnc = await reencryptField(ring, {
+      table: "webhooks",
+      column: "signing_secret",
+      rowId: webhookId,
+      ciphertext: row.signing_secret_enc,
+    });
+    const res = await db
+      .prepare(
+        `UPDATE webhooks
+         SET signing_secret_enc = ?1, signing_secret_key_version = ?2, updated_at = ?3
+         WHERE id = ?4 AND signing_secret_enc = ?5`
+      )
+      .bind(nextEnc, ring.activeVersion, new Date().toISOString(), webhookId, row.signing_secret_enc)
+      .run();
+    if ((res.meta?.changes ?? 0) === 1) {
+      return true;
+    }
+  }
+  throw new Error(`CAS conflict while re-encrypting webhook secret ${webhookId}`);
+}
+
 /**
  * Bounded per-invocation CAS re-encryption pass (M5):
  * Processes at most `REENCRYPT_BATCH_LIMIT` rows per HTTP call so large firms never hit D1's
@@ -474,6 +517,24 @@ async function runIdempotentReencryptPass(
       .all<{ id: string }>();
     for (const b of bankRows) {
       if (await casReencryptBankAccount(db, ring, b.id)) {
+        reencryptedCount += 1;
+      }
+      budget -= 1;
+      if (budget <= 0) break;
+    }
+  }
+
+  if (budget > 0) {
+    const { results: webhookRows } = await db
+      .prepare(
+        `SELECT id FROM webhooks
+         WHERE signing_secret_key_version != ?1
+         LIMIT ?2`
+      )
+      .bind(ring.activeVersion, budget)
+      .all<{ id: string }>();
+    for (const w of webhookRows) {
+      if (await casReencryptWebhookSecret(db, ring, w.id)) {
         reencryptedCount += 1;
       }
       budget -= 1;

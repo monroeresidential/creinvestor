@@ -736,3 +736,193 @@ export const offeringSurveyResponses = sqliteTable("offering_survey_responses", 
   createdAt: text("created_at").notNull(),
   updatedAt: text("updated_at").notNull(),
 });
+
+export const waterfallModels = sqliteTable("waterfall_models", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => offerings.id, { onDelete: "cascade" }),
+  version: integer("version").notNull(),
+  effectiveFrom: text("effective_from").notNull(),
+  mode: text("mode").notNull(),
+  dayCount: text("day_count").notNull().default("actual_365"),
+  compounding: text("compounding").notNull().default("simple"),
+  tiersJson: text("tiers_json").notNull(),
+  createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+});
+
+export const waterfallRuns = sqliteTable("waterfall_runs", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => offerings.id, { onDelete: "cascade" }),
+  waterfallModelId: text("waterfall_model_id")
+    .notNull()
+    .references(() => waterfallModels.id, { onDelete: "restrict" }),
+  asOfDate: text("as_of_date").notNull(),
+  distributableCents: integer("distributable_cents").notNull(),
+  status: text("status").notNull().default("draft"),
+  totalLpCents: integer("total_lp_cents").notNull(),
+  totalGpCents: integer("total_gp_cents").notNull(),
+  summaryJson: text("summary_json").notNull(),
+  finalizedByUserId: text("finalized_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  finalizedAt: text("finalized_at"),
+  createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+});
+
+export const waterfallAllocations = sqliteTable("waterfall_allocations", {
+  id: text("id").primaryKey(),
+  runId: text("run_id")
+    .notNull()
+    .references(() => waterfallRuns.id, { onDelete: "cascade" }),
+  holdingId: text("holding_id").references(() => holdings.id, { onDelete: "restrict" }),
+  profileId: text("profile_id").references(() => investorProfiles.id, { onDelete: "restrict" }),
+  recipientRole: text("recipient_role").notNull(),
+  recipientLabel: text("recipient_label").notNull(),
+  tierIndex: integer("tier_index").notNull(),
+  tierType: text("tier_type").notNull(),
+  amountCents: integer("amount_cents").notNull(),
+  createdAt: text("created_at").notNull(),
+});
+
+export const capitalCalls = sqliteTable("capital_calls", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => offerings.id, { onDelete: "cascade" }),
+  offeringClassId: text("offering_class_id").references(() => offeringClasses.id, {
+    onDelete: "set null",
+  }),
+  title: text("title").notNull(),
+  callDate: text("call_date").notNull(),
+  dueDate: text("due_date").notNull(),
+  totalCalledCents: integer("total_called_cents").notNull(),
+  status: text("status").notNull().default("issued"),
+  notes: text("notes"),
+  createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const capitalCallItems = sqliteTable("capital_call_items", {
+  id: text("id").primaryKey(),
+  capitalCallId: text("capital_call_id")
+    .notNull()
+    .references(() => capitalCalls.id, { onDelete: "cascade" }),
+  holdingId: text("holding_id")
+    .notNull()
+    .references(() => holdings.id, { onDelete: "restrict" }),
+  profileId: text("profile_id")
+    .notNull()
+    .references(() => investorProfiles.id, { onDelete: "restrict" }),
+  calledCents: integer("called_cents").notNull(),
+  fundedCents: integer("funded_cents").notNull().default(0),
+  status: text("status").notNull().default("pending"),
+  lastTransactionId: text("last_transaction_id").references(() => transactions.id, {
+    onDelete: "set null",
+  }),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const distributionBatches = sqliteTable("distribution_batches", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => offerings.id, { onDelete: "cascade" }),
+  waterfallRunId: text("waterfall_run_id")
+    .unique()
+    .references(() => waterfallRuns.id, { onDelete: "restrict" }),
+  effectiveDate: text("effective_date").notNull(),
+  status: text("status").notNull().default("draft"),
+  totalCents: integer("total_cents").notNull(),
+  releasedCents: integer("released_cents").notNull().default(0),
+  heldCents: integer("held_cents").notNull().default(0),
+  createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  executedByUserId: text("executed_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  executedAt: text("executed_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const distributionBatchItems = sqliteTable("distribution_batch_items", {
+  id: text("id").primaryKey(),
+  batchId: text("batch_id")
+    .notNull()
+    .references(() => distributionBatches.id, { onDelete: "cascade" }),
+  holdingId: text("holding_id")
+    .notNull()
+    .references(() => holdings.id, { onDelete: "restrict" }),
+  profileId: text("profile_id")
+    .notNull()
+    .references(() => investorProfiles.id, { onDelete: "restrict" }),
+  bankAccountId: text("bank_account_id").references(() => bankAccounts.id, { onDelete: "set null" }),
+  payoutMethod: text("payout_method").notNull(),
+  amountCents: integer("amount_cents").notNull(),
+  rocCents: integer("roc_cents").notNull().default(0),
+  status: text("status").notNull().default("pending"),
+  holdReason: text("hold_reason"),
+  transactionId: text("transaction_id").references(() => transactions.id, { onDelete: "set null" }),
+  rocTransactionId: text("roc_transaction_id").references(() => transactions.id, {
+    onDelete: "set null",
+  }),
+  releasedAt: text("released_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const oauthMcpTokens = sqliteTable("oauth_mcp_tokens", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  tokenPrefix: text("token_prefix").notNull(),
+  tokenHash: text("token_hash").notNull().unique(),
+  scopesJson: text("scopes_json").notNull(),
+  createdByUserId: text("created_by_user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "restrict" }),
+  expiresAt: text("expires_at").notNull(),
+  lastUsedAt: text("last_used_at"),
+  revokedAt: text("revoked_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const oauthMcpAuthCodes = sqliteTable("oauth_mcp_auth_codes", {
+  id: text("id").primaryKey(),
+  codeHash: text("code_hash").notNull().unique(),
+  clientId: text("client_id").notNull(),
+  clientName: text("client_name").notNull(),
+  redirectUri: text("redirect_uri").notNull(),
+  scopesJson: text("scopes_json").notNull(),
+  codeChallenge: text("code_challenge").notNull(),
+  codeChallengeMethod: text("code_challenge_method").notNull().default("S256"),
+  createdByUserId: text("created_by_user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "restrict" }),
+  expiresAt: text("expires_at").notNull(),
+  consumedAt: text("consumed_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const webhooks = sqliteTable("webhooks", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  targetUrl: text("target_url").notNull(),
+  eventsJson: text("events_json").notNull(),
+  signingSecretEnc: text("signing_secret_enc").notNull(),
+  signingSecretKeyVersion: integer("signing_secret_key_version").notNull(),
+  isActive: integer("is_active").notNull().default(1),
+  createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const webhookDeliveries = sqliteTable("webhook_deliveries", {
+  id: text("id").primaryKey(),
+  webhookId: text("webhook_id")
+    .notNull()
+    .references(() => webhooks.id, { onDelete: "cascade" }),
+  eventType: text("event_type").notNull(),
+  status: text("status").notNull(),
+  httpStatus: integer("http_status"),
+  errorMessage: text("error_message"),
+  deliveredAt: text("delivered_at").notNull(),
+});

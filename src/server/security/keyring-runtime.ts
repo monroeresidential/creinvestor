@@ -127,6 +127,13 @@ export async function findReferencedEncryptedVersions(
     referenced.add(row.kv);
   }
 
+  const { results: webhookKvs } = await db
+    .prepare("SELECT DISTINCT signing_secret_key_version AS kv FROM webhooks")
+    .all<{ kv: number }>();
+  for (const row of webhookKvs) {
+    referenced.add(row.kv);
+  }
+
   return [...referenced].sort((a, b) => a - b);
 }
 

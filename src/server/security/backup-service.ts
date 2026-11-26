@@ -50,6 +50,15 @@ export const BACKUP_EXPORT_TABLES = [
   "soft_commitments",
   "offering_views",
   "offering_survey_responses",
+  "waterfall_models",
+  "waterfall_runs",
+  "waterfall_allocations",
+  "capital_calls",
+  "capital_call_items",
+  "distribution_batches",
+  "distribution_batch_items",
+  "webhooks",
+  "webhook_deliveries",
   "audit_logs",
 ] as const;
 

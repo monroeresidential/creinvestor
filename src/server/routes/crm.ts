@@ -22,6 +22,7 @@ import { resolveKeyRingState } from "@server/security/keyring-runtime";
 import { type AppVariables, enforceManifestPolicy } from "@server/security/policy";
 import { generateOpaqueToken } from "@server/security/sessions";
 import { sha256Hex } from "@server/security/totp";
+import { scheduleSignedWebhooks } from "@server/security/webhooks";
 
 const CONTACT_STATUSES = [
   "lead",
@@ -585,6 +586,12 @@ export function createCrmRoutes(): Hono<{ Bindings: Env; Variables: AppVariables
     }
 
     await db.batch(statements);
+
+    await scheduleSignedWebhooks(c, db, "contact.created", {
+      contactId,
+      status: parsed.data.status ?? "lead",
+    });
+
     return c.json({ ok: true, id: contactId }, 201);
   });
 

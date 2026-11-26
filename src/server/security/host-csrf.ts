@@ -85,6 +85,17 @@ export function validateCsrfRequest(options: {
     return { ok: true };
   }
 
+  // OAuth 2.1 Bearer-token MCP & PKCE token endpoints: non-browser clients call POST /api/mcp or
+  // POST /api/oauth/token without cookies or Origin. Cookie-bearing requests are NEVER exempt here
+  // (and both routes also explicitly reject any Cookie header).
+  if (
+    method === "POST" &&
+    (url.pathname === "/api/mcp" || url.pathname === "/api/oauth/token") &&
+    !options.request.headers.get("Cookie")
+  ) {
+    return { ok: true };
+  }
+
   if (isCsrfExemptPath(url.pathname)) {
     return { ok: true };
   }

@@ -5,6 +5,10 @@ import { applySecurityHeaders, securityHeadersMiddleware } from "@server/middlew
 import { createAdminSecurityRoutes } from "@server/routes/admin-security";
 import { createAuthRoutes } from "@server/routes/auth";
 import { createBankAccountRoutes } from "@server/routes/bank-accounts";
+import {
+  createCapitalCallRoutes,
+  createDistributionBatchRoutes,
+} from "@server/routes/capital-calls";
 import { createCrmRoutes } from "@server/routes/crm";
 import {
   createPortalDealRoomRoutes,
@@ -14,11 +18,18 @@ import {
 import { createDocumentRoutes } from "@server/routes/documents";
 import { createPublicEmailRoutes } from "@server/routes/email-public";
 import { createLedgerRoutes } from "@server/routes/ledger";
+import {
+  createAdminMcpRoutes,
+  createMcpEndpointRoute,
+  createOAuthTokenRoute,
+} from "@server/routes/mcp";
 import { createPasskeyRoutes } from "@server/routes/passkeys";
 import { createPortalRoutes } from "@server/routes/portal";
 import { createSetupRoutes } from "@server/routes/setup";
 import { createTaxRoutes } from "@server/routes/tax";
 import { createUpdateRoutes } from "@server/routes/updates";
+import { createWaterfallRoutes } from "@server/routes/waterfalls";
+import { createWebhookRoutes } from "@server/routes/webhooks";
 import { triggerAuditAnchor } from "@server/security/audit-client";
 import { runOffsiteD1Backup } from "@server/security/backup-service";
 import {
@@ -190,6 +201,50 @@ app.get("/.well-known/security.txt", async (c) => {
   }
 });
 
+async function buildOAuthProtectedResourceMetadata(db: D1DatabaseSession | D1Database, reqUrl: string) {
+  const firm = await db
+    .prepare("SELECT canonical_domain FROM firm_settings WHERE id = 'default'")
+    .first<{ canonical_domain: string | null }>()
+    .catch(() => null);
+  const origin = firm?.canonical_domain ? `https://${firm.canonical_domain}` : new URL(reqUrl).origin;
+  return {
+    resource: `${origin}/api/mcp`,
+    authorization_servers: [origin],
+    bearer_methods_supported: ["header"],
+    scopes_supported: ["read:offerings", "read:crm_summary", "read:updates", "read:ledger_summary"],
+    resource_documentation: `${origin}/`,
+  };
+}
+
+// RFC 9728 §3.1 path-scoped protected resource metadata matching `https://<origin>/api/mcp`
+app.get("/.well-known/oauth-protected-resource/api/mcp", async (c) => {
+  return c.json(await buildOAuthProtectedResourceMetadata(primaryDb(c.env.DB), c.req.url));
+});
+
+// Root fallback for clients discovering `/.well-known/oauth-protected-resource`
+app.get("/.well-known/oauth-protected-resource", async (c) => {
+  return c.json(await buildOAuthProtectedResourceMetadata(primaryDb(c.env.DB), c.req.url));
+});
+
+// RFC 8414 OAuth 2.1 Authorization Server Metadata (PKCE S256)
+app.get("/.well-known/oauth-authorization-server", async (c) => {
+  const firm = await primaryDb(c.env.DB)
+    .prepare("SELECT canonical_domain FROM firm_settings WHERE id = 'default'")
+    .first<{ canonical_domain: string | null }>()
+    .catch(() => null);
+  const origin = firm?.canonical_domain ? `https://${firm.canonical_domain}` : new URL(c.req.url).origin;
+  return c.json({
+    issuer: origin,
+    authorization_endpoint: `${origin}/api/oauth/authorize`,
+    token_endpoint: `${origin}/api/oauth/token`,
+    response_types_supported: ["code"],
+    grant_types_supported: ["authorization_code"],
+    code_challenge_methods_supported: ["S256"],
+    token_endpoint_auth_methods_supported: ["none"],
+    scopes_supported: ["read:offerings", "read:crm_summary", "read:updates", "read:ledger_summary"],
+  });
+});
+
 app.get("/api/health", enforceManifestPolicy("GET /api/health"), async (c) => {
   try {
     const row = await primaryDb(c.env.DB)
@@ -264,6 +319,13 @@ app.route("/api/bank-accounts", createBankAccountRoutes());
 app.route("/api/deal-rooms", createSponsorDealRoomRoutes());
 app.route("/api/public/deal-rooms", createPublicDealRoomRoutes());
 app.route("/api/portal/deal-rooms", createPortalDealRoomRoutes());
+app.route("/api/waterfalls", createWaterfallRoutes());
+app.route("/api/capital-calls", createCapitalCallRoutes());
+app.route("/api/distributions/batches", createDistributionBatchRoutes());
+app.route("/api/admin/mcp", createAdminMcpRoutes());
+app.route("/api/oauth", createOAuthTokenRoute());
+app.route("/api/mcp", createMcpEndpointRoute());
+app.route("/api/webhooks", createWebhookRoutes());
 app.route("/api/portal", createPortalRoutes());
 
 app.all("/api/*", (c) => {
@@ -320,6 +382,7 @@ export default {
         .prepare("DELETE FROM investor_invites WHERE accepted_at IS NULL AND expires_at < ?1")
         .bind(nowIso),
       db.prepare("DELETE FROM webauthn_challenges WHERE expires_at < ?1").bind(nowIso),
+      db.prepare("DELETE FROM oauth_mcp_auth_codes WHERE expires_at < ?1").bind(nowIso),
       db
         .prepare("DELETE FROM email_change_requests WHERE completed_at IS NULL AND expires_at < ?1")
         .bind(nowIso),

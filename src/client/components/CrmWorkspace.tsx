@@ -22,6 +22,7 @@ import { DealRoomsSponsorPanel } from "./DealRoomsSponsorPanel";
 import { SponsorBankVerifications } from "./SponsorBankVerifications";
 import { TaxCenterPanel } from "./TaxCenterPanel";
 import { UpdatesAndDocsPanel } from "./UpdatesAndDocsPanel";
+import { WaterfallsAndOpsPanel } from "./WaterfallsAndOpsPanel";
 
 interface CrmWorkspaceProps {
   userRole: string;
@@ -217,7 +218,15 @@ async function apiRequest<T>(
   return data;
 }
 
-type WorkspaceTab = "directory" | "pipelines" | "tasks" | "ledger" | "deal_rooms" | "updates" | "tax";
+type WorkspaceTab =
+  | "directory"
+  | "pipelines"
+  | "tasks"
+  | "ledger"
+  | "deal_rooms"
+  | "waterfalls"
+  | "updates"
+  | "tax";
 
 export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>("directory");
@@ -880,6 +889,18 @@ export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
           >
             <Building2 className="h-4 w-4" />
             Deal Rooms
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab("waterfalls")}
+            className={`inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold ${
+              activeTab === "waterfalls"
+                ? "bg-emerald-500 text-slate-950"
+                : "border border-slate-800 bg-slate-900/70 text-slate-300 hover:bg-slate-800"
+            }`}
+          >
+            <Table2 className="h-4 w-4" />
+            Waterfalls &amp; Ops
           </button>
           <button
             type="button"
@@ -2021,6 +2042,9 @@ export function CrmWorkspace({ userRole, stepUpValid }: CrmWorkspaceProps) {
           tags={tags}
           contacts={contacts.map((c) => ({ id: c.id, full_name: c.full_name, email: c.email }))}
         />
+      )}
+      {activeTab === "waterfalls" && (
+        <WaterfallsAndOpsPanel userRole={userRole} stepUpValid={stepUpValid} offerings={offerings} />
       )}
       {activeTab === "updates" && (
         <UpdatesAndDocsPanel userRole={userRole} offerings={offerings} tags={tags} />

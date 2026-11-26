@@ -17,6 +17,7 @@ import { type AppVariables, enforceManifestPolicy } from "@server/security/polic
 import { getProfileAccessForPrincipal } from "@server/security/scopes";
 import { isInternalSponsorRole } from "@server/security/sessions";
 import { resolveTurnstileConfig, verifyTurnstileToken } from "@server/security/turnstile";
+import { scheduleSignedWebhooks } from "@server/security/webhooks";
 
 const upsertDealRoomSchema = z.object({
   visibility: z.enum(["private_506b", "public_506c"]),
@@ -1232,6 +1233,14 @@ export function createPublicDealRoomRoutes(): Hono<{ Bindings: Env; Variables: A
         metadata: { offeringId: room.offering_id, source: "public_506c", status },
       }).catch(() => {});
 
+      await scheduleSignedWebhooks(c, db, "soft_commitment.submitted", {
+        commitmentId: id,
+        offeringId: room.offering_id,
+        amountCents: parsed.data.amountCents,
+        status,
+        source: "public_506c",
+      });
+
       return c.json({ ok: true, id, status }, 201);
     }
   );
@@ -1559,6 +1568,14 @@ export function createPortalDealRoomRoutes(): Hono<{ Bindings: Env; Variables: A
           amountCents: parsed.data.amountCents,
           status,
         },
+      });
+
+      await scheduleSignedWebhooks(c, db, "soft_commitment.submitted", {
+        commitmentId: id,
+        offeringId,
+        amountCents: parsed.data.amountCents,
+        status,
+        source: "portal",
       });
 
       return c.json({ ok: true, id, status }, 201);
