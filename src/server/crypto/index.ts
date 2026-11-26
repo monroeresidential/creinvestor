@@ -1,0 +1,92 @@
+export {
+  CryptoAuthError,
+  CryptoError,
+  CryptoFormatError,
+  CryptoKeyError,
+  CryptoSizeMismatchError,
+  type CryptoErrorCode,
+} from "./errors";
+
+export {
+  decodeStrictBase64,
+  decodeStrictHex,
+  encodeBase64,
+  encodeHex,
+  randomBytes,
+  timingSafeEqualBytes,
+} from "./encoding";
+
+export {
+  HKDF_INFO,
+  HKDF_SALT_STRING,
+  KeyMaterial,
+  KeyRing,
+  MASTER_KEY_BYTES,
+  MAX_KEY_VERSION,
+  MIN_SECRET_TOKEN_BYTES,
+  assertValidKeyVersion,
+  computeKeyFingerprint,
+  computeKeyFingerprintFromBytes,
+  decodeAndValidateMasterKey,
+  decodeAndValidateSecretToken,
+  verifyKeyFingerprint,
+  type KeyRingEntryInput,
+} from "./keys";
+
+export {
+  FIELD_NONCE_BYTES,
+  decryptField,
+  encryptField,
+  parseFieldKeyVersion,
+  reencryptField,
+  type DecryptFieldInput,
+  type EncryptFieldInput,
+  type FieldContext,
+} from "./field";
+
+export {
+  DEFAULT_DOC_CHUNK_SIZE,
+  DOC_DEK_BYTES,
+  DOC_FORMAT_VERSION,
+  DOC_GCM_TAG_BYTES,
+  DOC_HEADER_SIZE,
+  DOC_MAGIC_ASCII,
+  DOC_NONCE_PREFIX_BYTES,
+  DOC_WRAP_NONCE_BYTES,
+  MAX_DOC_CHUNK_SIZE,
+  MAX_DOC_PLAINTEXT_SIZE,
+  MIN_DOC_CHUNK_SIZE,
+  buildChunkAad,
+  buildChunkNonce,
+  buildDocumentHeader,
+  calculateEncryptedDocumentSize,
+  computeDocumentMetaMac,
+  decryptDocumentStream,
+  encryptDocumentForStorage,
+  encryptDocumentStream,
+  generateDocumentDek,
+  getDocMagicBytes,
+  parseDocumentHeader,
+  parseWrappedDekKeyVersion,
+  rewrapDocumentDek,
+  unwrapDocumentDek,
+  verifyDocumentMetaMac,
+  wrapDocumentDek,
+  type DecryptDocumentStreamInput,
+  type DocumentMetaMacInput,
+  type EncryptDocumentStreamInput,
+  type EncryptDocumentStreamResult,
+} from "./document";
+
+export {
+  AUDIT_GENESIS_HASH,
+  AUDIT_ROTATION_ACTION,
+  canonicalizeAuditPayload,
+  canonicalizeMetadataJson,
+  createAuditRotationCheckpoint,
+  signAuditEntry,
+  verifyAuditChain,
+  type AuditChainEntryPayload,
+  type SignedAuditChainEntry,
+  type VerifyAuditChainOptions,
+} from "./audit";
