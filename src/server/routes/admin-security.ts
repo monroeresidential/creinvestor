@@ -156,28 +156,114 @@ async function casReencryptFirmTurnstile(
   throw new Error("CAS conflict while re-encrypting firm_settings.turnstile_secret_key");
 }
 
-async function runIdempotentReencryptPass(
+const REENCRYPT_BATCH_LIMIT = 200;
+
+async function casReencryptProfileTaxId(
   db: D1DatabaseSession | D1Database,
-  ring: KeyRing
-): Promise<{ reencryptedCount: number; remainingOldVersions: number[] }> {
-  let reencryptedCount = 0;
-  if (await casReencryptFirmTurnstile(db, ring)) {
-    reencryptedCount += 1;
-  }
-  const { results: userRows } = await db
-    .prepare(
-      "SELECT id FROM users WHERE totp_secret_enc IS NOT NULL AND (totp_secret_key_version IS NULL OR totp_secret_key_version != ?1)"
-    )
-    .bind(ring.activeVersion)
-    .all<{ id: string }>();
-  for (const u of userRows) {
-    if (await casReencryptUserTotp(db, ring, u.id)) {
-      reencryptedCount += 1;
+  ring: KeyRing,
+  profileId: string
+): Promise<boolean> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const row = await db
+      .prepare("SELECT tax_id_enc, tax_id_key_version FROM investor_profiles WHERE id = ?1")
+      .bind(profileId)
+      .first<{ tax_id_enc: string | null; tax_id_key_version: number | null }>();
+    if (!row?.tax_id_enc) return false;
+    if (parseFieldKeyVersion(row.tax_id_enc) === ring.activeVersion) {
+      // Repair stale tax_id_key_version column if ciphertext was already on activeVersion (Nit).
+      if (row.tax_id_key_version !== ring.activeVersion) {
+        await db
+          .prepare(
+            "UPDATE investor_profiles SET tax_id_key_version = ?1, updated_at = ?2 WHERE id = ?3 AND tax_id_enc = ?4"
+          )
+          .bind(ring.activeVersion, new Date().toISOString(), profileId, row.tax_id_enc)
+          .run();
+      }
+      return false;
+    }
+
+    const updated = await reencryptField(ring, {
+      table: "investor_profiles",
+      column: "tax_id",
+      rowId: profileId,
+      ciphertext: row.tax_id_enc,
+    });
+    const res = await db
+      .prepare(
+        `UPDATE investor_profiles
+         SET tax_id_enc = ?1, tax_id_key_version = ?2, updated_at = ?3
+         WHERE id = ?4 AND tax_id_enc = ?5`
+      )
+      .bind(updated, ring.activeVersion, new Date().toISOString(), profileId, row.tax_id_enc)
+      .run();
+    if ((res.meta?.changes ?? 0) === 1) {
+      return true;
     }
   }
+  throw new Error(`CAS conflict while re-encrypting investor_profiles.tax_id for ${profileId}`);
+}
+
+/**
+ * Bounded per-invocation CAS re-encryption pass (M5):
+ * Processes at most `REENCRYPT_BATCH_LIMIT` rows per HTTP call so large firms never hit D1's
+ * 1,000-queries-per-invocation limit. Callers loop on `hasMore` until `readyToFinalize === true`.
+ */
+async function runIdempotentReencryptPass(
+  db: D1DatabaseSession | D1Database,
+  ring: KeyRing,
+  batchLimit = REENCRYPT_BATCH_LIMIT
+): Promise<{ reencryptedCount: number; remainingOldVersions: number[]; hasMore: boolean }> {
+  let reencryptedCount = 0;
+  let budget = Math.max(1, batchLimit);
+
+  if (budget > 0 && (await casReencryptFirmTurnstile(db, ring))) {
+    reencryptedCount += 1;
+    budget -= 1;
+  }
+
+  if (budget > 0) {
+    const { results: userRows } = await db
+      .prepare(
+        `SELECT id FROM users
+         WHERE totp_secret_enc IS NOT NULL AND (totp_secret_key_version IS NULL OR totp_secret_key_version != ?1)
+         LIMIT ?2`
+      )
+      .bind(ring.activeVersion, budget)
+      .all<{ id: string }>();
+    for (const u of userRows) {
+      if (await casReencryptUserTotp(db, ring, u.id)) {
+        reencryptedCount += 1;
+      }
+      budget -= 1;
+      if (budget <= 0) break;
+    }
+  }
+
+  if (budget > 0) {
+    const { results: profileRows } = await db
+      .prepare(
+        `SELECT id FROM investor_profiles
+         WHERE tax_id_enc IS NOT NULL AND (tax_id_key_version IS NULL OR tax_id_key_version != ?1)
+         LIMIT ?2`
+      )
+      .bind(ring.activeVersion, budget)
+      .all<{ id: string }>();
+    for (const p of profileRows) {
+      if (await casReencryptProfileTaxId(db, ring, p.id)) {
+        reencryptedCount += 1;
+      }
+      budget -= 1;
+      if (budget <= 0) break;
+    }
+  }
+
   const referenced = await findReferencedEncryptedVersions(db);
   const remainingOldVersions = referenced.filter((v) => v !== ring.activeVersion);
-  return { reencryptedCount, remainingOldVersions };
+  return {
+    reencryptedCount,
+    remainingOldVersions,
+    hasMore: remainingOldVersions.length > 0,
+  };
 }
 
 interface SignedAnchorHeader {
@@ -861,7 +947,7 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
         ],
       });
 
-      const { reencryptedCount, remainingOldVersions } = await runIdempotentReencryptPass(
+      const { reencryptedCount, remainingOldVersions, hasMore } = await runIdempotentReencryptPass(
         db,
         dualRing
       );
@@ -873,13 +959,14 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
         activeVersion: newVersion,
         reencryptedCount,
         remainingOldVersions,
-        readyToFinalize: remainingOldVersions.length === 0,
+        hasMore,
+        readyToFinalize: !hasMore,
         auditAnchorKey: anchor.r2Key ?? null,
       });
     }
   );
 
-  // Rotation Step 2b: Idempotent resumable CAS re-encryption pass during rotation_in_progress (H2)
+  // Rotation Step 2b: Idempotent resumable CAS re-encryption pass during rotation_in_progress (H2, M5)
   router.post(
     "/key-rotation/reencrypt",
     enforceManifestPolicy("POST /api/admin/security/key-rotation/reencrypt"),
@@ -892,7 +979,7 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
         );
       }
       const db = primaryDb(c.env.DB);
-      const { reencryptedCount, remainingOldVersions } = await runIdempotentReencryptPass(
+      const { reencryptedCount, remainingOldVersions, hasMore } = await runIdempotentReencryptPass(
         db,
         keyState.ring
       );
@@ -902,7 +989,8 @@ export function createAdminSecurityRoutes(): Hono<{ Bindings: Env; Variables: Ap
         drainingVersion: keyState.drainingVersion,
         reencryptedCount,
         remainingOldVersions,
-        readyToFinalize: remainingOldVersions.length === 0,
+        hasMore,
+        readyToFinalize: !hasMore,
       });
     }
   );

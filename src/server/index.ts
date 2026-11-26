@@ -4,6 +4,8 @@ import type { EmailQueueMessage, Env } from "@server/env";
 import { applySecurityHeaders, securityHeadersMiddleware } from "@server/middleware/security-headers";
 import { createAdminSecurityRoutes } from "@server/routes/admin-security";
 import { createAuthRoutes } from "@server/routes/auth";
+import { createCrmRoutes } from "@server/routes/crm";
+import { createLedgerRoutes } from "@server/routes/ledger";
 import { createSetupRoutes } from "@server/routes/setup";
 import { triggerAuditAnchor } from "@server/security/audit-client";
 import { isRequestOnCanonicalDomain, validateCsrfRequest } from "@server/security/host-csrf";
@@ -232,6 +234,8 @@ app.get("/api/status", enforceManifestPolicy("GET /api/status"), async (c) => {
 app.route("/api/setup", createSetupRoutes());
 app.route("/api/auth", createAuthRoutes());
 app.route("/api/admin/security", createAdminSecurityRoutes());
+app.route("/api/crm", createCrmRoutes());
+app.route("/api/ledger", createLedgerRoutes());
 
 app.all("/api/*", (c) => {
   return c.json({ error: "Not found" }, 404);

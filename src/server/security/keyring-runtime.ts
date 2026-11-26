@@ -97,6 +97,15 @@ export async function findReferencedEncryptedVersions(
     referenced.add(row.kv);
   }
 
+  const { results: profileTaxKvs } = await db
+    .prepare(
+      "SELECT DISTINCT tax_id_key_version AS kv FROM investor_profiles WHERE tax_id_key_version IS NOT NULL"
+    )
+    .all<{ kv: number }>();
+  for (const row of profileTaxKvs) {
+    referenced.add(row.kv);
+  }
+
   return [...referenced].sort((a, b) => a - b);
 }
 

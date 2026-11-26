@@ -1,4 +1,4 @@
-import { integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { integer, primaryKey, sqliteTable, text } from "drizzle-orm/sqlite-core";
 
 export const FIRM_SETTINGS_ROW_UUID = "00000000-0000-4000-8000-000000000001";
 
@@ -120,4 +120,252 @@ export const auditLogs = sqliteTable("audit_logs", {
   metadataJson: text("metadata_json").notNull(),
   rotationPrevMac: text("rotation_prev_mac"),
   rotationPrevKeyVersion: integer("rotation_prev_key_version"),
+});
+
+export const contacts = sqliteTable("contacts", {
+  id: text("id").primaryKey(),
+  userId: text("user_id")
+    .unique()
+    .references(() => users.id, { onDelete: "set null" }),
+  firstName: text("first_name").notNull(),
+  lastName: text("last_name").notNull(),
+  fullName: text("full_name").notNull(),
+  email: text("email").notNull().unique(),
+  phone: text("phone"),
+  company: text("company"),
+  title: text("title"),
+  status: text("status").notNull().default("lead"),
+  ownerUserId: text("owner_user_id").references(() => users.id, { onDelete: "set null" }),
+  leadSource: text("lead_source"),
+  utmSource: text("utm_source"),
+  utmMedium: text("utm_medium"),
+  utmCampaign: text("utm_campaign"),
+  utmContent: text("utm_content"),
+  utmTerm: text("utm_term"),
+  investmentCapacityCents: integer("investment_capacity_cents"),
+  preferredAssetTypes: text("preferred_asset_types"),
+  notes: text("notes"),
+  emailOptOut: integer("email_opt_out").notNull().default(0),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const investorProfiles = sqliteTable("investor_profiles", {
+  id: text("id").primaryKey(),
+  contactId: text("contact_id")
+    .notNull()
+    .references(() => contacts.id, { onDelete: "cascade" }),
+  profileName: text("profile_name").notNull(),
+  entityType: text("entity_type").notNull(),
+  legalName: text("legal_name").notNull(),
+  taxIdEnc: text("tax_id_enc"),
+  taxIdKeyVersion: integer("tax_id_key_version"),
+  taxIdType: text("tax_id_type"),
+  taxIdLast4: text("tax_id_last4"),
+  addressLine1: text("address_line1"),
+  addressLine2: text("address_line2"),
+  city: text("city"),
+  state: text("state"),
+  postalCode: text("postal_code"),
+  country: text("country").notNull().default("US"),
+  distributionPreference: text("distribution_preference").notNull().default("ach"),
+  isActive: integer("is_active").notNull().default(1),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const profileShares = sqliteTable("profile_shares", {
+  id: text("id").primaryKey(),
+  profileId: text("profile_id")
+    .notNull()
+    .references(() => investorProfiles.id, { onDelete: "cascade" }),
+  sharedWithUserId: text("shared_with_user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  permission: text("permission").notNull(),
+  grantedByUserId: text("granted_by_user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "restrict" }),
+  revokedAt: text("revoked_at"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const accreditations = sqliteTable("accreditations", {
+  id: text("id").primaryKey(),
+  contactId: text("contact_id")
+    .notNull()
+    .references(() => contacts.id, { onDelete: "cascade" }),
+  profileId: text("profile_id").references(() => investorProfiles.id, { onDelete: "set null" }),
+  ruleType: text("rule_type").notNull(),
+  status: text("status").notNull(),
+  verifierName: text("verifier_name"),
+  verifiedAt: text("verified_at"),
+  expiresAt: text("expires_at"),
+  notes: text("notes"),
+  createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const tags = sqliteTable("tags", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull().unique(),
+  color: text("color").notNull().default("#10b981"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const contactTags = sqliteTable(
+  "contact_tags",
+  {
+    contactId: text("contact_id")
+      .notNull()
+      .references(() => contacts.id, { onDelete: "cascade" }),
+    tagId: text("tag_id")
+      .notNull()
+      .references(() => tags.id, { onDelete: "cascade" }),
+    createdAt: text("created_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.contactId, table.tagId] })]
+);
+
+export const offerings = sqliteTable("offerings", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull(),
+  slug: text("slug").notNull().unique(),
+  entityName: text("entity_name"),
+  assetType: text("asset_type"),
+  location: text("location"),
+  status: text("status").notNull().default("open"),
+  offeringRule: text("offering_rule").notNull().default("506b"),
+  targetRaiseCents: integer("target_raise_cents"),
+  minimumInvestmentCents: integer("minimum_investment_cents"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const offeringClasses = sqliteTable("offering_classes", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => offerings.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  preferredReturnBps: integer("preferred_return_bps"),
+  description: text("description"),
+  createdAt: text("created_at").notNull(),
+});
+
+export const pipelines = sqliteTable("pipelines", {
+  id: text("id").primaryKey(),
+  name: text("name").notNull().unique(),
+  description: text("description"),
+  isDefault: integer("is_default").notNull().default(0),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const pipelineStages = sqliteTable("pipeline_stages", {
+  id: text("id").primaryKey(),
+  pipelineId: text("pipeline_id")
+    .notNull()
+    .references(() => pipelines.id, { onDelete: "cascade" }),
+  name: text("name").notNull(),
+  position: integer("position").notNull(),
+  color: text("color").notNull().default("#3b82f6"),
+});
+
+export const pipelineEntries = sqliteTable("pipeline_entries", {
+  id: text("id").primaryKey(),
+  pipelineId: text("pipeline_id")
+    .notNull()
+    .references(() => pipelines.id, { onDelete: "cascade" }),
+  stageId: text("stage_id")
+    .notNull()
+    .references(() => pipelineStages.id, { onDelete: "restrict" }),
+  contactId: text("contact_id")
+    .notNull()
+    .references(() => contacts.id, { onDelete: "cascade" }),
+  offeringId: text("offering_id").references(() => offerings.id, { onDelete: "set null" }),
+  targetCommitmentCents: integer("target_commitment_cents"),
+  ownerUserId: text("owner_user_id").references(() => users.id, { onDelete: "set null" }),
+  position: integer("position").notNull().default(0),
+  notes: text("notes"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const tasks = sqliteTable("tasks", {
+  id: text("id").primaryKey(),
+  contactId: text("contact_id").references(() => contacts.id, { onDelete: "cascade" }),
+  offeringId: text("offering_id").references(() => offerings.id, { onDelete: "set null" }),
+  title: text("title").notNull(),
+  description: text("description"),
+  status: text("status").notNull().default("open"),
+  priority: text("priority").notNull().default("normal"),
+  dueAt: text("due_at"),
+  assignedToUserId: text("assigned_to_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  completedAt: text("completed_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const activities = sqliteTable("activities", {
+  id: text("id").primaryKey(),
+  contactId: text("contact_id")
+    .notNull()
+    .references(() => contacts.id, { onDelete: "cascade" }),
+  offeringId: text("offering_id").references(() => offerings.id, { onDelete: "set null" }),
+  activityType: text("activity_type").notNull(),
+  subject: text("subject").notNull(),
+  body: text("body"),
+  occurredAt: text("occurred_at").notNull(),
+  createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+});
+
+export const holdings = sqliteTable("holdings", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => offerings.id, { onDelete: "restrict" }),
+  offeringClassId: text("offering_class_id").references(() => offeringClasses.id, {
+    onDelete: "set null",
+  }),
+  profileId: text("profile_id")
+    .notNull()
+    .references(() => investorProfiles.id, { onDelete: "restrict" }),
+  status: text("status").notNull().default("active"),
+  committedCents: integer("committed_cents").notNull().default(0),
+  fundedCents: integer("funded_cents").notNull().default(0),
+  ownershipBps: integer("ownership_bps"),
+  units: text("units"),
+  investedAt: text("invested_at"),
+  notes: text("notes"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const transactions = sqliteTable("transactions", {
+  id: text("id").primaryKey(),
+  holdingId: text("holding_id")
+    .notNull()
+    .references(() => holdings.id, { onDelete: "restrict" }),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => offerings.id, { onDelete: "restrict" }),
+  profileId: text("profile_id")
+    .notNull()
+    .references(() => investorProfiles.id, { onDelete: "restrict" }),
+  txType: text("tx_type").notNull(),
+  amountCents: integer("amount_cents").notNull(),
+  fundedDeltaCents: integer("funded_delta_cents").notNull().default(0),
+  effectiveDate: text("effective_date").notNull(),
+  status: text("status").notNull().default("posted"),
+  reference: text("reference"),
+  memo: text("memo"),
+  voidedAt: text("voided_at"),
+  voidToken: text("void_token"),
+  postToken: text("post_token"),
+  createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
 });

@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Building2, KeyRound, Lock, Mail, ShieldAlert, ShieldCheck, Users } from "lucide-react";
 import { TurnstileWidget } from "./TurnstileWidget";
+import { CrmWorkspace } from "./components/CrmWorkspace";
 
 interface AppStatus {
   setupStep: number;
@@ -790,29 +791,33 @@ export function App() {
               )}
             </div>
 
-            <div className="grid gap-5 sm:grid-cols-3">
-              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                <Users className="h-5 w-5 text-emerald-400" />
-                <h2 className="mt-3 text-sm font-semibold text-white">Investor CRM</h2>
-                <p className="mt-1.5 text-sm text-slate-400">
-                  Contacts, multi-entity profiles, pipelines, tasks, and core holdings ledger.
-                </p>
+            {me.user.role === "sponsor_admin" || me.user.role === "sponsor_member" ? (
+              <CrmWorkspace userRole={me.user.role} stepUpValid={me.stepUpValid} />
+            ) : (
+              <div className="grid gap-5 sm:grid-cols-3">
+                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+                  <Users className="h-5 w-5 text-emerald-400" />
+                  <h2 className="mt-3 text-sm font-semibold text-white">Investor Portal</h2>
+                  <p className="mt-1.5 text-sm text-slate-400">
+                    Your investor updates, encrypted documents, and portfolio summary.
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+                  <Mail className="h-5 w-5 text-emerald-400" />
+                  <h2 className="mt-3 text-sm font-semibold text-white">Investor Updates</h2>
+                  <p className="mt-1.5 text-sm text-slate-400">
+                    Quarterly reports and sponsor announcements.
+                  </p>
+                </div>
+                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
+                  <Lock className="h-5 w-5 text-emerald-400" />
+                  <h2 className="mt-3 text-sm font-semibold text-white">Encrypted K-1 Vault</h2>
+                  <p className="mt-1.5 text-sm text-slate-400">
+                    Step-up protected tax documents and K-1 statements.
+                  </p>
+                </div>
               </div>
-              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                <Mail className="h-5 w-5 text-emerald-400" />
-                <h2 className="mt-3 text-sm font-semibold text-white">Investor Updates</h2>
-                <p className="mt-1.5 text-sm text-slate-400">
-                  Sanitized composer, Cloudflare Email Service delivery &amp; Queues fan-out.
-                </p>
-              </div>
-              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                <Lock className="h-5 w-5 text-emerald-400" />
-                <h2 className="mt-3 text-sm font-semibold text-white">Encrypted K-1 Vault</h2>
-                <p className="mt-1.5 text-sm text-slate-400">
-                  Chunked AES-256-GCM R2 tax vault with human-confirmed K-1 matching.
-                </p>
-              </div>
-            </div>
+            )}
           </section>
         )}
       </main>

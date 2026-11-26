@@ -5,6 +5,7 @@ import { utf8Encode } from "@server/crypto/encoding";
 import type { Env } from "@server/env";
 import {
   STEP_UP_VALID_MS,
+  isInternalSponsorRole,
   isSponsorRole,
   loadSessionPrincipal,
   type AuthenticatedPrincipal,
@@ -58,6 +59,51 @@ export const ROUTE_POLICIES: Readonly<Record<string, RoutePolicy>> = Object.free
   "POST /api/admin/security/key-rotation/reencrypt": "step_up_sponsor_admin",
   "POST /api/admin/security/key-rotation/finalize": "step_up_sponsor_admin",
   "POST /api/admin/security/key-rotation/cancel": "step_up_sponsor_admin",
+
+  // Investor CRM (Commit 4)
+  "GET /api/crm/contacts": "sponsor_any",
+  "POST /api/crm/contacts": "sponsor_any",
+  "GET /api/crm/contacts/export.csv": "sponsor_any",
+  "POST /api/crm/contacts/import-csv": "sponsor_any",
+  "GET /api/crm/contacts/:id": "sponsor_any",
+  "PATCH /api/crm/contacts/:id": "sponsor_any",
+  "DELETE /api/crm/contacts/:id": "sponsor_admin",
+  "POST /api/crm/contacts/:id/profiles": "sponsor_any",
+  "GET /api/crm/profiles": "sponsor_any",
+  "PATCH /api/crm/profiles/:id": "sponsor_any",
+  "PUT /api/crm/profiles/:id/tax-id": "step_up_sponsor_admin",
+  "POST /api/crm/profiles/:id/reveal-tax-id": "step_up_sponsor_admin",
+  "POST /api/crm/profiles/:id/shares": "sponsor_admin",
+  "DELETE /api/crm/profiles/:id/shares/:shareId": "sponsor_admin",
+  "POST /api/crm/contacts/:id/accreditations": "sponsor_any",
+  "PATCH /api/crm/accreditations/:id": "sponsor_any",
+  "GET /api/crm/tags": "sponsor_any",
+  "POST /api/crm/tags": "sponsor_any",
+  "DELETE /api/crm/tags/:id": "sponsor_admin",
+  "GET /api/crm/pipelines": "sponsor_any",
+  "POST /api/crm/pipelines": "sponsor_admin",
+  "POST /api/crm/pipelines/:id/entries": "sponsor_any",
+  "PATCH /api/crm/pipeline-entries/:id": "sponsor_any",
+  "DELETE /api/crm/pipeline-entries/:id": "sponsor_any",
+  "GET /api/crm/tasks": "sponsor_any",
+  "POST /api/crm/tasks": "sponsor_any",
+  "PATCH /api/crm/tasks/:id": "sponsor_any",
+  "GET /api/crm/contacts/:id/activities": "sponsor_any",
+  "POST /api/crm/contacts/:id/activities": "sponsor_any",
+
+  // Core Offerings & Holdings/Transactions Ledger (Commit 4)
+  "GET /api/ledger/offerings": "sponsor_any",
+  "POST /api/ledger/offerings": "sponsor_admin",
+  "PATCH /api/ledger/offerings/:id": "sponsor_admin",
+  "POST /api/ledger/offerings/:id/classes": "sponsor_admin",
+  "GET /api/ledger/holdings": "sponsor_any",
+  "POST /api/ledger/holdings": "sponsor_any",
+  "PATCH /api/ledger/holdings/:id": "sponsor_any",
+  "GET /api/ledger/transactions": "sponsor_any",
+  "POST /api/ledger/transactions": "sponsor_any",
+  "PATCH /api/ledger/transactions/:id": "sponsor_admin",
+  "GET /api/ledger/transactions/export.csv": "sponsor_any",
+  "POST /api/ledger/transactions/import-csv": "sponsor_any",
 });
 
 export function allowedStepUpMethods(principal: {
@@ -187,7 +233,7 @@ export function enforceManifestPolicy(
       return c.json({ error: "MFA verification required", code: "MFA_REQUIRED" }, 403);
     }
 
-    if (policy === "sponsor_any" && !isSponsorRole(principal.role)) {
+    if (policy === "sponsor_any" && !isInternalSponsorRole(principal.role)) {
       return c.json({ error: "Forbidden" }, 403);
     }
 

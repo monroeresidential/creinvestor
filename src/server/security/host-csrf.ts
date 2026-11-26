@@ -86,10 +86,12 @@ export function validateCsrfRequest(options: {
   }
 
   const contentType = options.request.headers.get("Content-Type") ?? "";
+  const lowerContentType = contentType.toLowerCase();
+  const isBodylessDelete = method === "DELETE" && lowerContentType === "";
   const isJsonOrMultipart =
-    contentType.toLowerCase().startsWith("application/json") ||
-    contentType.toLowerCase().startsWith("multipart/form-data");
-  if (!isJsonOrMultipart) {
+    lowerContentType.startsWith("application/json") ||
+    lowerContentType.startsWith("multipart/form-data");
+  if (!isBodylessDelete && !isJsonOrMultipart) {
     return {
       ok: false,
       reason: "Mutating API requests require application/json or multipart/form-data",

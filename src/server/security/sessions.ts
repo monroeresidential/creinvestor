@@ -33,8 +33,14 @@ export interface AuthenticatedPrincipal {
   absoluteExpiresAt: string;
 }
 
+/** Any sponsor-affiliated role that requires mandatory TOTP MFA on sign-in. */
 export function isSponsorRole(role: UserRole): boolean {
   return role === "sponsor_admin" || role === "sponsor_member" || role === "co_sponsor";
+}
+
+/** Internal firm sponsor roles with firm-wide CRM/ledger access (explicitly excludes external `co_sponsor` — M2). */
+export function isInternalSponsorRole(role: UserRole): boolean {
+  return role === "sponsor_admin" || role === "sponsor_member";
 }
 
 function getCookieName(request: Request, env: Env): string {
