@@ -1,30 +1,178 @@
 import { Hono } from "hono";
+import { primaryDb } from "@server/db/primary";
 import type { EmailQueueMessage, Env } from "@server/env";
 import { applySecurityHeaders, securityHeadersMiddleware } from "@server/middleware/security-headers";
+import { createAdminSecurityRoutes } from "@server/routes/admin-security";
+import { createAuthRoutes } from "@server/routes/auth";
+import { createSetupRoutes } from "@server/routes/setup";
+import { triggerAuditAnchor } from "@server/security/audit-client";
+import { isRequestOnCanonicalDomain, validateCsrfRequest } from "@server/security/host-csrf";
+import { resolveKeyRingState } from "@server/security/keyring-runtime";
+import { type AppVariables, enforceManifestPolicy } from "@server/security/policy";
+import { resolvePublicTurnstileSiteKey } from "@server/security/turnstile";
 
 export { SecurityLimiter } from "@server/durable-objects/security-limiter";
 export { AuditSequencer } from "@server/durable-objects/audit-sequencer";
 
-export const app = new Hono<{ Bindings: Env }>();
+export const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
 app.use("*", securityHeadersMiddleware);
 
-app.get("/.well-known/security.txt", () => {
-  // Returns 404 until the sponsor configures a real security contact in Firm Settings (Commit 3).
-  return new Response("Not Found", {
-    status: 404,
+function renderKeyMismatchHtml(reason: string): Response {
+  const escapedReason = reason
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CREInvestor — Encryption Key Recovery Required</title>
+</head>
+<body>
+  <main>
+    <h1>503 Service Unavailable — Encryption Key Mismatch</h1>
+    <p>CREInvestor has failed closed to protect encrypted tax documents and investor PII.</p>
+    <p><strong>Diagnostic:</strong> ${escapedReason}</p>
+    <p>Administrator action: restore the matching <code>ENCRYPTION_MASTER_KEY</code> (and <code>ENCRYPTION_MASTER_KEY_PREVIOUS</code> during rotation) from your offline Recovery Kit using <code>npx wrangler secret bulk</code>, then reload.</p>
+  </main>
+</body>
+</html>`;
+  const response = new Response(html, {
+    status: 503,
     headers: {
-      "Content-Type": "text/plain; charset=utf-8",
+      "Content-Type": "text/html; charset=utf-8",
       "Cache-Control": "no-store",
     },
   });
+  applySecurityHeaders(response.headers, false);
+  return response;
+}
+
+// Canonical-host enforcement, pre-login 503 key-mismatch guard, fail-closed D1 check, and CSRF protection.
+app.use("*", async (c, next) => {
+  const url = new URL(c.req.url);
+  const path = url.pathname;
+  const isHealth = path === "/api/health";
+  const isHealthOrStatus =
+    isHealth || path === "/api/status" || path === "/.well-known/security.txt";
+
+  let firm: {
+    canonical_domain: string | null;
+    setup_step: number;
+  } | null = null;
+
+  try {
+    firm = await primaryDb(c.env.DB)
+      .prepare("SELECT canonical_domain, setup_step FROM firm_settings WHERE id = 'default'")
+      .first<{ canonical_domain: string | null; setup_step: number }>();
+  } catch {
+    if (isHealth) {
+      await next();
+      return;
+    }
+    // Fail CLOSED on D1 failure rather than skipping host/503/CSRF checks (L3).
+    if (path.startsWith("/api/")) {
+      return c.json({ error: "Database unavailable" }, 503);
+    }
+    return c.text("Service Unavailable", 503);
+  }
+
+  const setupCompleted = (firm?.setup_step ?? 0) >= 2;
+
+  if (
+    setupCompleted &&
+    firm?.canonical_domain &&
+    !isHealth &&
+    !isRequestOnCanonicalDomain(c.req.raw, firm.canonical_domain, c.env)
+  ) {
+    if (path.startsWith("/api/")) {
+      return c.json({ error: "Requests must target the configured canonical domain" }, 421);
+    }
+    return c.redirect(`https://${firm.canonical_domain}${path}`, 308);
+  }
+
+  if (!isHealthOrStatus && setupCompleted) {
+    const keyState = await resolveKeyRingState(c.env);
+    if (keyState.status === "key_mismatch") {
+      if (path.startsWith("/api/")) {
+        return c.json({ error: "encryption_key_mismatch", message: keyState.reason }, 503);
+      }
+      return renderKeyMismatchHtml(keyState.reason);
+    }
+  }
+
+  if (path.startsWith("/api/")) {
+    const csrf = validateCsrfRequest({
+      request: c.req.raw,
+      env: c.env,
+      canonicalDomain: firm?.canonical_domain ?? null,
+      setupCompleted,
+    });
+    if (!csrf.ok) {
+      return c.json({ error: csrf.reason, code: "CSRF_REJECTED" }, 403);
+    }
+  }
+
+  await next();
 });
 
-app.get("/api/health", async (c) => {
+app.get("/.well-known/security.txt", async (c) => {
   try {
-    const row = await c.env.DB.prepare(
-      "SELECT value FROM system_meta WHERE key = ?1"
-    )
+    const firm = await primaryDb(c.env.DB)
+      .prepare(
+        "SELECT canonical_domain, security_contact_email, security_txt_expires_at FROM firm_settings WHERE id = 'default'"
+      )
+      .first<{
+        canonical_domain: string | null;
+        security_contact_email: string | null;
+        security_txt_expires_at: string | null;
+      }>();
+
+    // Never serve an unconfigured or expired security.txt (RFC 9116 - L8).
+    const expiresMs = firm?.security_txt_expires_at ? Date.parse(firm.security_txt_expires_at) : NaN;
+    if (!firm?.security_contact_email || Number.isNaN(expiresMs) || expiresMs <= Date.now()) {
+      return new Response("Not Found", {
+        status: 404,
+        headers: {
+          "Content-Type": "text/plain; charset=utf-8",
+          "Cache-Control": "no-store",
+        },
+      });
+    }
+
+    const lines = [
+      `Contact: mailto:${firm.security_contact_email}`,
+      `Expires: ${firm.security_txt_expires_at}`,
+      "Preferred-Languages: en",
+    ];
+    if (firm.canonical_domain) {
+      lines.push(`Canonical: https://${firm.canonical_domain}/.well-known/security.txt`);
+    }
+
+    return new Response(`${lines.join("\n")}\n`, {
+      status: 200,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "public, max-age=3600",
+      },
+    });
+  } catch {
+    return new Response("Not Found", {
+      status: 404,
+      headers: {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Cache-Control": "no-store",
+      },
+    });
+  }
+});
+
+app.get("/api/health", enforceManifestPolicy("GET /api/health"), async (c) => {
+  try {
+    const row = await primaryDb(c.env.DB)
+      .prepare("SELECT value FROM system_meta WHERE key = ?1")
       .bind("schema_version")
       .first<{ value: string }>();
 
@@ -45,6 +193,45 @@ app.get("/api/health", async (c) => {
     );
   }
 });
+
+app.get("/api/status", enforceManifestPolicy("GET /api/status"), async (c) => {
+  const db = primaryDb(c.env.DB);
+  const [firm, keyState] = await Promise.all([
+    db
+      .prepare(
+        `SELECT canonical_domain, firm_name, branding_primary_color, setup_step, setup_recovery_confirmed_at, turnstile_site_key
+         FROM firm_settings WHERE id = 'default'`
+      )
+      .first<{
+        canonical_domain: string | null;
+        firm_name: string | null;
+        branding_primary_color: string | null;
+        setup_step: number;
+        setup_recovery_confirmed_at: string | null;
+        turnstile_site_key: string | null;
+      }>(),
+    resolveKeyRingState(c.env),
+  ]);
+
+  // Public status never decrypts turnstile_secret_key_enc!
+  const turnstileSiteKey = resolvePublicTurnstileSiteKey(c.env, firm?.turnstile_site_key ?? null);
+
+  return c.json({
+    setupStep: firm?.setup_step ?? 0,
+    setupCompleted: (firm?.setup_step ?? 0) >= 2,
+    recoveryKitConfirmed: Boolean(firm?.setup_recovery_confirmed_at),
+    canonicalDomain: firm?.canonical_domain ?? null,
+    firmName: firm?.firm_name ?? "CREInvestor",
+    brandingPrimaryColor: firm?.branding_primary_color ?? "#10b981",
+    keyStatus: keyState.status,
+    keyWarning: keyState.status === "ok" ? keyState.warning ?? null : null,
+    turnstileSiteKey,
+  });
+});
+
+app.route("/api/setup", createSetupRoutes());
+app.route("/api/auth", createAuthRoutes());
+app.route("/api/admin/security", createAdminSecurityRoutes());
 
 app.all("/api/*", (c) => {
   return c.json({ error: "Not found" }, 404);
@@ -67,17 +254,36 @@ export default {
   },
 
   async queue(batch: MessageBatch<EmailQueueMessage>, _env: Env): Promise<void> {
-    // Commit 5 implements investor update & notification fan-out with error classification.
     for (const message of batch.messages) {
       message.ack();
     }
   },
 
-  async scheduled(_controller: ScheduledController, _env: Env, _ctx: ExecutionContext): Promise<void> {
-    // Commits 3-6 implement audit anchoring, session/challenge cleanup, deferred email retry, and D1 backups.
+  async scheduled(
+    _controller: ScheduledController,
+    env: Env,
+    _ctx: ExecutionContext
+  ): Promise<void> {
+    const db = primaryDb(env.DB);
+    const nowIso = new Date().toISOString();
+
+    await db.batch([
+      db
+        .prepare(
+          "DELETE FROM sessions WHERE absolute_expires_at < ?1 OR (revoked_at IS NOT NULL AND revoked_at < ?2)"
+        )
+        .bind(nowIso, new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString()),
+      db.prepare("DELETE FROM auth_tokens WHERE expires_at < ?1").bind(nowIso),
+    ]);
+
+    await triggerAuditAnchor(env).catch(() => {});
   },
 
-  async email(_message: ForwardableEmailMessage, _env: Env, _ctx: ExecutionContext): Promise<void> {
+  async email(
+    _message: ForwardableEmailMessage,
+    _env: Env,
+    _ctx: ExecutionContext
+  ): Promise<void> {
     // Commit 7 implements inbound reply subdomain ingestion into CRM activity timeline.
   },
 } satisfies ExportedHandler<Env, EmailQueueMessage>;

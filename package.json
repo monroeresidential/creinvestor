@@ -34,6 +34,7 @@
     }
   },
   "dependencies": {
+    "argon2-wasm-edge": "^1.0.23",
     "drizzle-orm": "^0.45.4",
     "hono": "^4.13.22",
     "lucide-react": "^1.81.0",

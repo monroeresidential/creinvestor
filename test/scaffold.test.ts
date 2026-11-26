@@ -116,7 +116,7 @@ describe("Commit 1: Scaffold, Cloudflare bindings, and security headers", () => 
       status: "ok",
       app: "creinvestor",
       database: "ok",
-      schemaVersion: "0001_initial",
+      schemaVersion: "0002_auth_setup_audit",
     });
   });
 
