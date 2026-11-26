@@ -12,6 +12,7 @@ import {
 import { primaryDb } from "@server/db/primary";
 import type { Env } from "@server/env";
 import { appendAuditLog } from "@server/security/audit-client";
+import { canPrincipalAccessDealRoom } from "@server/security/deal-room-access";
 import { resolveKeyRingState } from "@server/security/keyring-runtime";
 import {
   type AppVariables,
@@ -121,7 +122,7 @@ export async function canPrincipalDownloadDocument(
     return false;
   }
 
-  // 2. Offering-scoped document (non-tax): requires active/committed holding in that offering
+  // 2. Offering-scoped document (non-tax): requires active/committed holding OR published deal room access!
   if (doc.offering_id) {
     const holdingMatch = await db
       .prepare(
@@ -142,6 +143,17 @@ export async function canPrincipalDownloadDocument(
       .bind(principal.userId, doc.offering_id)
       .first<{ id: string }>();
     if (holdingMatch) {
+      return true;
+    }
+
+    // Non-holders with deal-room access may ONLY download documents explicitly opted into `deal_room_documents`!
+    const attachedToDealRoom = await db
+      .prepare(
+        "SELECT 1 AS ok FROM deal_room_documents WHERE offering_id = ?1 AND document_id = ?2 LIMIT 1"
+      )
+      .bind(doc.offering_id, doc.id)
+      .first<{ ok: number }>();
+    if (attachedToDealRoom?.ok === 1 && (await canPrincipalAccessDealRoom(db, principal, doc.offering_id))) {
       return true;
     }
   }

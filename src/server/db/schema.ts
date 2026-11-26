@@ -615,3 +615,124 @@ export const userAdminRecoveries = sqliteTable("user_admin_recoveries", {
   action: text("action").notNull(),
   createdAt: text("created_at").notNull(),
 });
+
+export const dealRooms = sqliteTable("deal_rooms", {
+  offeringId: text("offering_id")
+    .primaryKey()
+    .references(() => offerings.id, { onDelete: "cascade" }),
+  visibility: text("visibility").notNull().default("private_506b"),
+  isPublished: integer("is_published").notNull().default(0),
+  headline: text("headline").notNull(),
+  summaryHtml: text("summary_html").notNull().default(""),
+  targetIrrBps: integer("target_irr_bps"),
+  targetEquityMultipleBps: integer("target_equity_multiple_bps"),
+  holdPeriodMonths: integer("hold_period_months"),
+  minimumInvestmentCents: integer("minimum_investment_cents"),
+  fundingDeadline: text("funding_deadline"),
+  allowSoftCommitments: integer("allow_soft_commitments").notNull().default(1),
+  waitlistEnabled: integer("waitlist_enabled").notNull().default(1),
+  surveyQuestion: text("survey_question"),
+  publishedAt: text("published_at"),
+  createdByUserId: text("created_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const dealRoomTabs = sqliteTable("deal_room_tabs", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => dealRooms.offeringId, { onDelete: "cascade" }),
+  title: text("title").notNull(),
+  slug: text("slug").notNull(),
+  bodyHtml: text("body_html").notNull().default(""),
+  sortOrder: integer("sort_order").notNull().default(0),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const dealRoomGallery = sqliteTable("deal_room_gallery", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => dealRooms.offeringId, { onDelete: "cascade" }),
+  documentId: text("document_id")
+    .notNull()
+    .references(() => documents.id, { onDelete: "cascade" }),
+  caption: text("caption"),
+  sortOrder: integer("sort_order").notNull().default(0),
+  createdAt: text("created_at").notNull(),
+});
+
+export const dealRoomDocuments = sqliteTable("deal_room_documents", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => dealRooms.offeringId, { onDelete: "cascade" }),
+  documentId: text("document_id")
+    .notNull()
+    .references(() => documents.id, { onDelete: "cascade" }),
+  sortOrder: integer("sort_order").notNull().default(0),
+  addedByUserId: text("added_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+});
+
+export const dealRoomAccess = sqliteTable("deal_room_access", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => dealRooms.offeringId, { onDelete: "cascade" }),
+  contactId: text("contact_id").references(() => contacts.id, { onDelete: "cascade" }),
+  tagId: text("tag_id").references(() => tags.id, { onDelete: "cascade" }),
+  grantedByUserId: text("granted_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  createdAt: text("created_at").notNull(),
+});
+
+export const softCommitments = sqliteTable("soft_commitments", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => dealRooms.offeringId, { onDelete: "cascade" }),
+  contactId: text("contact_id").references(() => contacts.id, { onDelete: "set null" }),
+  profileId: text("profile_id").references(() => investorProfiles.id, { onDelete: "set null" }),
+  submittedByUserId: text("submitted_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  prospectName: text("prospect_name"),
+  prospectEmail: text("prospect_email"),
+  amountCents: integer("amount_cents").notNull(),
+  status: text("status").notNull().default("submitted"),
+  source: text("source").notNull().default("portal"),
+  accreditedAttestation: integer("accredited_attestation").notNull().default(0),
+  notes: text("notes"),
+  reviewedByUserId: text("reviewed_by_user_id").references(() => users.id, { onDelete: "set null" }),
+  reviewedAt: text("reviewed_at"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});
+
+export const offeringViews = sqliteTable("offering_views", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => dealRooms.offeringId, { onDelete: "cascade" }),
+  userId: text("user_id").references(() => users.id, { onDelete: "set null" }),
+  contactId: text("contact_id").references(() => contacts.id, { onDelete: "set null" }),
+  tabSlug: text("tab_slug").notNull().default("overview"),
+  durationSeconds: integer("duration_seconds").notNull().default(0),
+  source: text("source").notNull().default("portal"),
+  viewedAt: text("viewed_at").notNull(),
+});
+
+export const offeringSurveyResponses = sqliteTable("offering_survey_responses", {
+  id: text("id").primaryKey(),
+  offeringId: text("offering_id")
+    .notNull()
+    .references(() => dealRooms.offeringId, { onDelete: "cascade" }),
+  userId: text("user_id")
+    .notNull()
+    .references(() => users.id, { onDelete: "cascade" }),
+  contactId: text("contact_id").references(() => contacts.id, { onDelete: "set null" }),
+  interestLevel: text("interest_level").notNull(),
+  feedback: text("feedback"),
+  createdAt: text("created_at").notNull(),
+  updatedAt: text("updated_at").notNull(),
+});

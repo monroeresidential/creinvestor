@@ -42,6 +42,14 @@ export const BACKUP_EXPORT_TABLES = [
   "bank_accounts",
   "passkeys",
   "user_admin_recoveries",
+  "deal_rooms",
+  "deal_room_tabs",
+  "deal_room_gallery",
+  "deal_room_documents",
+  "deal_room_access",
+  "soft_commitments",
+  "offering_views",
+  "offering_survey_responses",
   "audit_logs",
 ] as const;
 

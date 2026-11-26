@@ -3,6 +3,7 @@ import { Building2, KeyRound, ShieldAlert, ShieldCheck } from "lucide-react";
 import { TurnstileWidget } from "./TurnstileWidget";
 import { CrmWorkspace } from "./components/CrmWorkspace";
 import { InvestorPortal } from "./components/InvestorPortal";
+import { PublicDealRoomView } from "./components/PublicDealRoomView";
 import { isWebAuthnSupported, runPasskeyAssertionInBrowser } from "./lib/webauthn-browser";
 
 interface AppStatus {
@@ -81,6 +82,14 @@ export function App() {
     () => consumeFragmentToken("/confirm-email-change") ?? ""
   );
   const [emailChangeStatus, setEmailChangeStatus] = useState<string | null>(null);
+  const [isPublicDealsView, setIsPublicDealsView] = useState<boolean>(() =>
+    typeof window !== "undefined" && (window.location.pathname === "/deals" || window.location.pathname.startsWith("/deals/"))
+  );
+  const [publicDealSlug] = useState<string | null>(() => {
+    if (typeof window === "undefined") return null;
+    const m = /^\/deals\/([^/]+)$/.exec(window.location.pathname);
+    return m?.[1] ? decodeURIComponent(m[1]) : null;
+  });
   const [portalViewMode, setPortalViewMode] = useState<"sponsor" | "investor">("sponsor");
   const [resetNewPassword, setResetNewPassword] = useState("");
   const [showForgotPassword, setShowForgotPassword] = useState(false);
@@ -744,7 +753,18 @@ export function App() {
           </section>
         )}
 
-        {!isResetConfirmView && !isInviteView && !isPreferencesView && !isEmailChangeView && status?.setupCompleted && !me && !showForgotPassword && (
+        {isPublicDealsView && status?.setupCompleted && (
+          <PublicDealRoomView
+            initialSlug={publicDealSlug}
+            turnstileSiteKey={status.turnstileSiteKey}
+            onExitToLogin={() => {
+              window.history.pushState(null, "", "/");
+              setIsPublicDealsView(false);
+            }}
+          />
+        )}
+
+        {!isPublicDealsView && !isResetConfirmView && !isInviteView && !isPreferencesView && !isEmailChangeView && status?.setupCompleted && !me && !showForgotPassword && (
           <section className="mx-auto max-w-md rounded-xl border border-slate-800 bg-slate-900/70 p-6">
             <h1 className="text-lg font-semibold text-white">Sign In</h1>
             <p className="mt-1 text-sm text-slate-400">
@@ -1021,7 +1041,7 @@ export function App() {
           </section>
         )}
 
-        {!isResetConfirmView && !isInviteView && !isPreferencesView && !isEmailChangeView && me && me.mfaVerified && (
+        {!isPublicDealsView && !isResetConfirmView && !isInviteView && !isPreferencesView && !isEmailChangeView && me && me.mfaVerified && (
           <section className="space-y-8">
             <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-5 py-4 print:hidden">
               <div className="flex items-center gap-3">

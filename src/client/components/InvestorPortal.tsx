@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   Briefcase,
+  Building2,
   CheckCircle2,
   Download,
   Eye,
@@ -18,11 +19,13 @@ import {
   Users,
 } from "lucide-react";
 import { isWebAuthnSupported, registerPasskeyInBrowser } from "../lib/webauthn-browser";
+import { InvestorDealRoomsPanel } from "./InvestorDealRoomsPanel";
 import { PdfCanvasPreview } from "./PdfCanvasPreview";
 import { SafeHtmlView } from "./SafeHtmlView";
 
 type PortalSection =
   | "investments"
+  | "deals"
   | "distributions"
   | "updates"
   | "tax"
@@ -32,6 +35,7 @@ type PortalSection =
 
 const SECTION_PATHS: Record<PortalSection, string> = {
   investments: "/app/my-investments",
+  deals: "/app/deals",
   distributions: "/app/distribution-history",
   updates: "/app/updates",
   tax: "/app/tax-center",
@@ -43,6 +47,7 @@ const SECTION_PATHS: Record<PortalSection, string> = {
 function initialSectionFromPath(): PortalSection {
   if (typeof window === "undefined") return "investments";
   const p = window.location.pathname;
+  if (p.startsWith("/app/deals")) return "deals";
   if (p.startsWith("/app/distribution-history")) return "distributions";
   if (p.startsWith("/app/updates")) return "updates";
   if (p.startsWith("/app/tax-center")) return "tax";
@@ -560,6 +565,7 @@ export function InvestorPortal() {
         {(
           [
             ["investments", "My Investments", Briefcase],
+            ["deals", "Deal Rooms", Building2],
             ["distributions", "Distribution History", Landmark],
             ["updates", "Updates & Docs", Mail],
             ["tax", "Tax Center & K-1s", FileSpreadsheet],
@@ -648,6 +654,18 @@ export function InvestorPortal() {
             </table>
           </div>
         </section>
+      )}
+
+      {/* 1b. LP DEAL ROOMS (506(b) Gated & 506(c) Open) */}
+      {section === "deals" && (
+        <InvestorDealRoomsPanel
+          profiles={profiles.map((p) => ({
+            id: p.id,
+            profile_name: p.profile_name,
+            access_level: p.access_level,
+          }))}
+          onPreviewPdf={(doc) => setPreviewDoc(doc)}
+        />
       )}
 
       {/* 2. DISTRIBUTION HISTORY (CSV + Printable PDF) */}

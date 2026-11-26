@@ -6,6 +6,11 @@ import { createAdminSecurityRoutes } from "@server/routes/admin-security";
 import { createAuthRoutes } from "@server/routes/auth";
 import { createBankAccountRoutes } from "@server/routes/bank-accounts";
 import { createCrmRoutes } from "@server/routes/crm";
+import {
+  createPortalDealRoomRoutes,
+  createPublicDealRoomRoutes,
+  createSponsorDealRoomRoutes,
+} from "@server/routes/deal-rooms";
 import { createDocumentRoutes } from "@server/routes/documents";
 import { createPublicEmailRoutes } from "@server/routes/email-public";
 import { createLedgerRoutes } from "@server/routes/ledger";
@@ -256,6 +261,9 @@ app.route("/api/email", createPublicEmailRoutes());
 app.route("/api/documents", createDocumentRoutes());
 app.route("/api/tax", createTaxRoutes());
 app.route("/api/bank-accounts", createBankAccountRoutes());
+app.route("/api/deal-rooms", createSponsorDealRoomRoutes());
+app.route("/api/public/deal-rooms", createPublicDealRoomRoutes());
+app.route("/api/portal/deal-rooms", createPortalDealRoomRoutes());
 app.route("/api/portal", createPortalRoutes());
 
 app.all("/api/*", (c) => {

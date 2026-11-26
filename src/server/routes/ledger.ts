@@ -297,10 +297,20 @@ export function createLedgerRoutes(): Hono<{ Bindings: Env; Variables: AppVariab
       });
 
       binds.push(offeringId);
-      await db
-        .prepare(`UPDATE offerings SET ${sets.join(", ")} WHERE id = ?${binds.length}`)
-        .bind(...binds)
-        .run();
+      const batchStmts: D1PreparedStatement[] = [
+        db.prepare(`UPDATE offerings SET ${sets.join(", ")} WHERE id = ?${binds.length}`).bind(...binds),
+      ];
+      // SEC Reg D safeguard: downgrading an offering to 506(b) atomically enforces private_506b deal room visibility!
+      if (parsed.data.offeringRule === "506b") {
+        batchStmts.push(
+          db
+            .prepare(
+              "UPDATE deal_rooms SET visibility = 'private_506b', updated_at = ?1 WHERE offering_id = ?2 AND visibility = 'public_506c'"
+            )
+            .bind(nowIso, offeringId)
+        );
+      }
+      await db.batch(batchStmts);
 
       return c.json({ ok: true });
     }
