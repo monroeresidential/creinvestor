@@ -2,7 +2,7 @@
 
 Open-source, single-tenant commercial real estate (CRE) sponsor CRM, investor update hub, and encrypted K-1 / tax document portal built 100% on Cloudflare.
 
-Hosted reference instance: **`creinvestor.app`** · Documentation: **[User & Developer Docs](https://monroeresidential.github.io/creinvestor/)** (source in [`website/`](./website))
+Hosted reference instance: **`creinvestor.app`** · Documentation: **[User & Developer Docs](https://docs.monroeresidential.com/)** (hosted on Cloudflare Workers Static Assets; source in [`website/`](./website))
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/monroeresidential/creinvestor)
 

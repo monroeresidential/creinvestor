@@ -8,8 +8,8 @@ const config: Config = {
     "Open-source, single-tenant CRE sponsor CRM, investor portal, encrypted K-1 vault, deal rooms & waterfall engine built 100% on Cloudflare.",
   favicon: "img/logo.svg",
 
-  url: "https://monroeresidential.github.io",
-  baseUrl: "/creinvestor/",
+  url: "https://docs.monroeresidential.com",
+  baseUrl: "/",
 
   organizationName: "monroeresidential",
   projectName: "creinvestor",

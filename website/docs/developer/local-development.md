@@ -65,6 +65,6 @@ npx wrangler deploy --dry-run # Verify Worker bundle, WASM modules, and all 9 Cl
 ```bash
 cd website
 npm ci
-npm start        # Live docs preview at http://localhost:3000/creinvestor/
+npm start        # Live docs preview at http://localhost:3000/
 npm run build    # Static build (fails on broken links)
 ```

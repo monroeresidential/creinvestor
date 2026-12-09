@@ -1,0 +1,17 @@
+{
+  "name": "creinvestor-docs",
+  "compatibility_date": "2026-11-26",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [
+    {
+      "pattern": "docs.monroeresidential.com",
+      "custom_domain": true
+    }
+  ],
+  "assets": {
+    "directory": "./build",
+    "not_found_handling": "404-page",
+    "html_handling": "auto-trailing-slash"
+  }
+}
