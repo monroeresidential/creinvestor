@@ -15,6 +15,9 @@ website/.cache-loader/
 .dev.vars
 .dev.vars.*
 !.dev.vars.example
+wrangler.*.jsonc
+wrangler.*.toml
+wrangler.local.jsonc
 .env
 .env.*
 !.env.example

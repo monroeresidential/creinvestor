@@ -5,7 +5,13 @@ import tailwindcss from "@tailwindcss/vite";
 import { cloudflare } from "@cloudflare/vite-plugin";
 
 export default defineConfig({
-  plugins: [react(), tailwindcss(), cloudflare()],
+  plugins: [
+    react(),
+    tailwindcss(),
+    cloudflare({
+      configPath: process.env.WRANGLER_CONFIG || "./wrangler.jsonc",
+    }),
+  ],
   resolve: {
     alias: {
       "@shared": path.resolve(import.meta.dirname, "src/shared"),
